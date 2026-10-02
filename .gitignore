@@ -1,0 +1,23 @@
+# Kompilacja i pliki wyjściowe Sloeber/Eclipse
+/Release/
+/Debug/
+/Default/
+/bin/
+
+# Tworzone przez Sloebera informacje o płytkach/rozszerzeniach
+/core/
+/libraries/
+
+# Pliki środowiska i indeksowania
+/.settings/
+/.cache/
+*.automed
+*.o
+*.d
+*.elf
+*.hex
+*.eep
+
+# Pliki systemowe OS
+.DS_Store
+Thumbs.db
