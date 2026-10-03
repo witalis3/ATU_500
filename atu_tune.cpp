@@ -184,7 +184,9 @@ static int atu_coarse_scan(atu_ctx_t *c, uint8_t cfg, atu_point_t *out)
 
     if (any) { *out = global_best; return ATU_M_OK; }
     return ATU_M_ABORT;
-}/* ---------------------- Faza 2: square search -------------------------- */
+}
+
+/* ---------------------- Faza 2: square search -------------------------- */
 
 static int atu_square_search(atu_ctx_t *c, atu_point_t *best)
 {

@@ -467,10 +467,12 @@ void loop()
 
 #ifdef DEBUG
             Serial.println("TUNE: wywoluje atu_tune()");
+            unsigned long tune_start_ms = millis();
 #endif
             atu_result_t tres = atu_tune(&atu_band_params, &hw);
 
 #ifdef DEBUG
+            unsigned long tune_elapsed_ms = millis() - tune_start_ms;
             Serial.print("atu_tune status=");
             Serial.print(tres.status);
             Serial.print(" measurements=");
@@ -483,8 +485,10 @@ void loop()
             Serial.print(tres.best.config);
             Serial.print(" rl=");
             Serial.println(tres.best.rl);
+            Serial.print("Czas strojenia: ");
+            Serial.print(tune_elapsed_ms / 1000.0f, 2);
+            Serial.println(" s");
 #endif
-
             if (tres.status == ATU_OK) {
                 ind = tres.best.ls;
                 cap = tres.best.cp;
@@ -639,8 +643,8 @@ byte readBandDataPort(void)
 
 void lcd_prep()
 {
-    lcd.print("ATU-500 start");
-    delay(150);
+    lcd.print("ATU-500  K6. 1.5");
+    delay(500);
     led_wr_str(0, 0, "PWR=  0W", 8);
     led_wr_str(1, 0, "SWR=0.00", 8);
     if (Auto)
