@@ -142,6 +142,8 @@ static int atu_measure(atu_ctx_t *c, uint8_t cfg,
 
 /* ---------------------- Faza 1: skan zgrubny --------------------------- */
 
+/* Faza 1: skan zgrubny metodą K6JCA — pierwszy lokalny pik w wierszu Cp.
+ * Szybko, ale wrażliwe na fałszywe szczyty w Cp=0. */
 static int atu_coarse_scan(atu_ctx_t *c, uint8_t cfg, atu_point_t *out)
 {
     const uint8_t step = c->p->min_step * ATU_START_MULT;
@@ -179,6 +181,36 @@ static int atu_coarse_scan(atu_ctx_t *c, uint8_t cfg, atu_point_t *out)
             rl_prev2 = rl_prev;   have_prev2 = have_prev;
             rl_prev  = rl;        have_prev  = true;
             ls_prev  = (uint8_t)lv;
+        }
+    }
+
+    if (any) { *out = global_best; return ATU_M_OK; }
+    return ATU_M_ABORT;
+}
+
+/* Faza 1 (wariant dokładny): pełny skan 2D siatki (Cp, Ls).
+ * Znajduje globalne maksimum RL w całej przestrzeni dopasowania.
+ * Koszt: 8×8 = 64 pomiary (dla 40 m) — ok. 1,5 s dłużej niż ory. */
+static int atu_coarse_scan_2d(atu_ctx_t *c, uint8_t cfg, atu_point_t *out)
+{
+    const uint8_t step = c->p->min_step * ATU_START_MULT;
+
+    atu_point_t global_best = { 0, 0, cfg, 0 };
+    bool any = false;
+
+    for (int cv = 0; cv <= (int)c->p->max_cp; cv += step) {
+        for (int lv = 0; lv <= (int)c->p->max_ls; lv += step) {
+            uint16_t rl;
+            int r = atu_measure(c, cfg, (uint8_t)lv, (uint8_t)cv, &rl);
+            if (r == ATU_M_POWER) return ATU_M_POWER;
+            if (r == ATU_M_ABORT) return ATU_M_ABORT;
+
+            if (!any || rl > global_best.rl) {
+                global_best.ls = (uint8_t)lv;
+                global_best.cp = (uint8_t)cv;
+                global_best.rl = rl;
+                any = true;
+            }
         }
     }
 
@@ -292,6 +324,10 @@ static int atu_rect_search(atu_ctx_t *c, atu_point_t *best)
 
 /* ---------------------- Główna procedura ------------------------------- */
 
+/* Próg „dobrego" dopasowania: rl_db = 20 dB ≈ SWR 1.22 w dobrze
+ * skalibrowanej skali. Poniżej tego progu uruchamiamy fallback 2D. */
+#define ATU_RL_HIGH  2000
+
 atu_result_t atu_tune(const atu_band_params_t *p, const atu_hw_t *hw_in)
 {
     atu_result_t result;
@@ -305,35 +341,47 @@ atu_result_t atu_tune(const atu_band_params_t *p, const atu_hw_t *hw_in)
     ctx.res = &result;
 
     int rc;
+    atu_point_t best = { 0, 0, 0, 0 };
 
-    /* ---------- Faza 0a: coarse scan w konfiguracji LsCp ---------- */
-    atu_point_t candA = { 0, 0, 0, 0 };
-    rc = atu_coarse_scan(&ctx, 0, &candA);
-    if (rc == ATU_M_POWER) { result.status = ATU_POWER_TOO_HIGH; return result; }
-    if (rc == ATU_M_ABORT) { result.status = ATU_ABORTED;        return result; }
-
-    atu_point_t best = candA;
-
-    /* ---------- Faza 0b: CpLs tylko jeśli LsCp słabo sobie radzi ----------
-     * Próg 2000 odpowiada rl_db = 20 dB (SWR ~1.22 w dobrze skalibrowanej
-     * skali). Dla łatwych obciążeń pomijamy CpLs — oszczędność czasu
-     * zwłaszcza na 80/60 m, gdzie coarse scan jest wolniejszy. */
-    if (best.rl < 2000) {
-#ifdef DEBUG
-        /* w atu_tune.cpp nie ma Serial — usuń ten blok jeśli kompilujesz
-         * bez Arduino; można zostawić pod #ifdef lub wyciąć. */
-#endif
-        atu_point_t candB = { 0, 0, 1, 0 };
-        rc = atu_coarse_scan(&ctx, 1, &candB);
+    /* ---------- Etap 1: ory LsCp ---------- */
+    {
+        atu_point_t c = { 0, 0, 0, 0 };
+        rc = atu_coarse_scan(&ctx, 0, &c);
         if (rc == ATU_M_POWER) { result.status = ATU_POWER_TOO_HIGH; return result; }
         if (rc == ATU_M_ABORT) { result.status = ATU_ABORTED;        return result; }
+        best = c;
+    }
 
-        if (candB.rl > best.rl) {
-            best = candB;
+    /* ---------- Etap 2: ory CpLs (tylko jeśli LsCp słabe) ---------- */
+    if (best.rl < ATU_RL_HIGH) {
+        atu_point_t c = { 0, 0, 1, 0 };
+        rc = atu_coarse_scan(&ctx, 1, &c);
+        if (rc == ATU_M_POWER) { result.status = ATU_POWER_TOO_HIGH; return result; }
+        if (rc == ATU_M_ABORT) { result.status = ATU_ABORTED;        return result; }
+        if (c.rl > best.rl) best = c;
+    }
+
+    /* ---------- Etap 3: fallback 2D w obu konfiguracjach ---------- */
+    if (best.rl < ATU_RL_HIGH) {
+        /* 2D LsCp */
+        {
+            atu_point_t c = { 0, 0, 0, 0 };
+            rc = atu_coarse_scan_2d(&ctx, 0, &c);
+            if (rc == ATU_M_POWER) { result.status = ATU_POWER_TOO_HIGH; return result; }
+            if (rc == ATU_M_ABORT) { result.status = ATU_ABORTED;        return result; }
+            if (c.rl > best.rl) best = c;
+        }
+        /* 2D CpLs */
+        {
+            atu_point_t c = { 0, 0, 1, 0 };
+            rc = atu_coarse_scan_2d(&ctx, 1, &c);
+            if (rc == ATU_M_POWER) { result.status = ATU_POWER_TOO_HIGH; return result; }
+            if (rc == ATU_M_ABORT) { result.status = ATU_ABORTED;        return result; }
+            if (c.rl > best.rl) best = c;
         }
     }
 
-    /* ---------- Faza 2: square search w wygranej konfiguracji ---------- */
+    /* ---------- Faza 2: square search ---------- */
     rc = atu_square_search(&ctx, &best);
     if (rc == ATU_M_POWER) { result.status = ATU_POWER_TOO_HIGH; return result; }
     if (rc == ATU_M_ABORT) { result.status = ATU_ABORTED;        return result; }
