@@ -26,6 +26,10 @@
  *        - power_ok() loguje też adc_rev
  *        - set_relays() loguje zmiany ls/cp + readback z MCP
  *        - loop() okresowy podgląd surowych ADC (fwd_raw / rev_raw)
+ *    1.6 (2026-10-04)
+ *    		- uśrednianie odczytu Forward i Reverse z ADC z odtzuceniem wartości skrajnych
+ *    1.7 (2026-10-04)
+ *    	- alternatywny coarse (ory lub 2D w zależności od efektu pierwszego podejścia do strojenia)
  */
 
 #include "Arduino.h"
@@ -178,17 +182,41 @@ bool set_relays(uint8_t ls, uint8_t cp, uint8_t config)
     return true;
 }
 
+uint16_t readADC_Filtered(uint8_t pin)
+{
+    uint16_t sum = 0;
+    uint16_t minVal = 1023;
+    uint16_t maxVal = 0;
+
+    for (uint8_t i = 0; i < 8; i++)
+    {
+        uint16_t val = analogRead(pin);
+        sum += val;
+        if (val < minVal) minVal = val;
+        if (val > maxVal) maxVal = val;
+    }
+
+    // Odrzucamy min i max, uśredniamy pozostałe 6 próbek
+    sum -= (minVal + maxVal);
+    return sum / 6;
+}
+
 void sample_fwd_ref(uint16_t *fwd, uint16_t *rev)
 {
     uint16_t f = 0, r = 0;
-    for (byte k = 0; k < PK_PWR_LOOPS; k++) {
-        uint16_t fi = analogRead(FWD_PIN);
-        uint16_t ri = analogRead(REF_PIN);
+    for (uint8_t k = 0; k < PK_PWR_LOOPS; k++)
+    {
+        // Wywołanie filtrowanego odczytu ADC zamiast czystego analogRead
+        uint16_t fi = readADC_Filtered(FWD_PIN);
+        uint16_t ri = readADC_Filtered(REF_PIN);
+
         if (fi > f) f = fi;
         if (ri > r) r = ri;
     }
+
     adc_fwd = f;
     adc_rev = r;
+
     if (fwd) *fwd = f;
     if (rev) *rev = r;
 }
@@ -465,12 +493,21 @@ void loop()
         if (tune_flag) {
             byte tune_band = current_band;
 
+            /* Zimny start strojenia — zgodnie z założeniem, że procedura
+             * zawsze startuje z (0,0,cfg=0), niezależnie od zawartości
+             * EEPROM ani stanu poprzedniego strojenia.
+             * Resetujemy też zmienne globalne ind/cap/SW, żeby ewentualne
+             * ich użycie poza atu_tune() (np. w diagnostyce) widziało
+             * spójny stan. */
+            ind = 0;
+            cap = 0;
+            set_relays(0, 0, 0);      /* to woła set_sw(0) → SW_PIN = 0, SW = 0 */
+
 #ifdef DEBUG
             Serial.println("TUNE: wywoluje atu_tune()");
             unsigned long tune_start_ms = millis();
 #endif
             atu_result_t tres = atu_tune(&atu_band_params, &hw);
-
 #ifdef DEBUG
             unsigned long tune_elapsed_ms = millis() - tune_start_ms;
             Serial.print("atu_tune status=");
@@ -643,7 +680,7 @@ byte readBandDataPort(void)
 
 void lcd_prep()
 {
-    lcd.print("ATU-500  K6. 1.5");
+    lcd.print("ATU-500  K6  1.7");
     delay(500);
     led_wr_str(0, 0, "PWR=  0W", 8);
     led_wr_str(1, 0, "SWR=0.00", 8);

@@ -21,4 +21,4 @@
 # Pliki systemowe OS
 .DS_Store
 Thumbs.db
-/sloeber.ino.cpp
+sloeber.ino.cpp
