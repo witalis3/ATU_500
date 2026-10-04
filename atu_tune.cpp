@@ -1,11 +1,13 @@
 /*
  * atu_tune.cpp
  *
- *  Implementacja algorytmu strojenia ATU wg K6JCA:
- *    - faza 1: skan zgrubny linii L
- *    - faza 2: square search z malejącym krokiem
- *    - faza 3: 4 przeszukiwania prostokątne (naprawa "false peak")
- *    - cache 3x3 dla pominięcia powtórnych pomiarów
+ *  Implementacja algorytmu strojenia ATU wg K6JCA z rozszerzeniem:
+ *    - Faza 1 (ory):    szybki skan linii L, potem square + rect
+ *    - Faza 2 (ory):    j.w. dla drugiej konfiguracji (CpLs)
+ *    - Faza 3 (2D):     fallback — pełny skan siatki w obu konfiguracjach
+ *
+ *  Decyzja o fallbacku 2D oparta na progu ATU_RL_SKIP_2D, sprawdzanym
+ *  PO pełnym pipeline (coarse + square + rect) dla danej konfiguracji.
  *
  *  Plik nie zależy od Arduino.h — komunikacja ze sprzętem przez atu_hw_t.
  */
@@ -15,8 +17,17 @@
 
 /* ---------------------- Stałe wewnętrzne ------------------------------- */
 
-#define ATU_SETTLE_MS   22
-#define ATU_START_MULT  8    /* krok początkowy = 8 × min_step */
+#define ATU_SETTLE_MS     22    /* przekaźniki + Vrl                      */
+#define ATU_START_MULT    8     /* krok startowy = 8 × min_step           */
+
+/* Próg "wystarczająco dobry": jeśli po pełnym pipeline danej konfiguracji
+ * rl >= ATU_RL_SKIP_2D, uznajemy wynik za satysfakcjonujący i NIE
+ * uruchamiamy fallbacku 2D.
+ * 1000 odpowiada RL ~20 dB (SWR ~1,22 w dobrze skalibrowanej skali). */
+#define ATU_RL_SKIP_2D    1000
+
+/* Próg "świetny" — używany wyłącznie do logu / statusu (na przyszłość). */
+#define ATU_RL_GOOD       2000
 
 /* ---------------------- Typy wewnętrzne -------------------------------- */
 
@@ -53,6 +64,7 @@ static void atu_cache_clear(atu_ctx_t *c)
 static void atu_cache_put(atu_ctx_t *c, uint8_t cfg,
                           uint8_t ls, uint8_t cp, uint16_t rl)
 {
+    /* aktualizacja istniejącego wpisu */
     for (int i = 0; i < 3; i++)
         for (int j = 0; j < 3; j++) {
             atu_cell_t *cc = &c->cache.cell[i][j];
@@ -61,6 +73,7 @@ static void atu_cache_put(atu_ctx_t *c, uint8_t cfg,
                 return;
             }
         }
+    /* wstawienie w wolny slot */
     for (int i = 0; i < 3; i++)
         for (int j = 0; j < 3; j++) {
             atu_cell_t *cc = &c->cache.cell[i][j];
@@ -70,6 +83,7 @@ static void atu_cache_put(atu_ctx_t *c, uint8_t cfg,
                 return;
             }
         }
+    /* cache pełen — zignoruj */
 }
 
 static void atu_cache_shift(atu_ctx_t *c, uint8_t new_ls, uint8_t new_cp, uint8_t step)
@@ -140,9 +154,11 @@ static int atu_measure(atu_ctx_t *c, uint8_t cfg,
     return ATU_M_OK;
 }
 
-/* ---------------------- Faza 1: skan zgrubny --------------------------- */
+/* =========================================================================
+ *  Faza zgrubna — dwa warianty
+ * ========================================================================= */
 
-/* Faza 1: skan zgrubny metodą K6JCA — pierwszy lokalny pik w wierszu Cp.
+/* Wariant 1: ory K6JCA — pierwszy lokalny pik w wierszu Cp.
  * Szybko, ale wrażliwe na fałszywe szczyty w Cp=0. */
 static int atu_coarse_scan(atu_ctx_t *c, uint8_t cfg, atu_point_t *out)
 {
@@ -169,6 +185,7 @@ static int atu_coarse_scan(atu_ctx_t *c, uint8_t cfg, atu_point_t *out)
                 any = true;
             }
 
+            /* wykrycie piku: rl_prev2 < rl_prev > rl */
             if (have_prev && have_prev2 &&
                 rl_prev2 < rl_prev && rl < rl_prev) {
                 out->ls     = ls_prev;
@@ -188,9 +205,8 @@ static int atu_coarse_scan(atu_ctx_t *c, uint8_t cfg, atu_point_t *out)
     return ATU_M_ABORT;
 }
 
-/* Faza 1 (wariant dokładny): pełny skan 2D siatki (Cp, Ls).
- * Znajduje globalne maksimum RL w całej przestrzeni dopasowania.
- * Koszt: 8×8 = 64 pomiary (dla 40 m) — ok. 1,5 s dłużej niż ory. */
+/* Wariant 2: pełny skan 2D siatki (Cp, Ls) — znajduje globalne maksimum.
+ * Wolniej, ale odporne na fałszywe szczyty. Używane jako fallback. */
 static int atu_coarse_scan_2d(atu_ctx_t *c, uint8_t cfg, atu_point_t *out)
 {
     const uint8_t step = c->p->min_step * ATU_START_MULT;
@@ -322,11 +338,32 @@ static int atu_rect_search(atu_ctx_t *c, atu_point_t *best)
     return ATU_M_OK;
 }
 
-/* ---------------------- Główna procedura ------------------------------- */
+/* =========================================================================
+ *  Główna procedura — hybryda ory + 2D fallback
+ * ========================================================================= */
 
-/* Próg „dobrego" dopasowania: rl_db = 20 dB ≈ SWR 1.22 w dobrze
- * skalibrowanej skali. Poniżej tego progu uruchamiamy fallback 2D. */
-#define ATU_RL_HIGH  2000
+/* Pomocnicza: pełny pipeline (coarse ory + square + rect) dla konfiguracji.
+ * Zwraca kod wewnętrzny. Wynik w *out. */
+static int atu_full_pipe_ory(atu_ctx_t *c, uint8_t cfg, atu_point_t *out)
+{
+    int rc = atu_coarse_scan(c, cfg, out);
+    if (rc != ATU_M_OK) return rc;
+    rc = atu_square_search(c, out);
+    if (rc != ATU_M_OK) return rc;
+    rc = atu_rect_search(c, out);
+    return rc;
+}
+
+/* Pomocnicza: pełny pipeline (coarse 2D + square + rect) dla konfiguracji. */
+static int atu_full_pipe_2d(atu_ctx_t *c, uint8_t cfg, atu_point_t *out)
+{
+    int rc = atu_coarse_scan_2d(c, cfg, out);
+    if (rc != ATU_M_OK) return rc;
+    rc = atu_square_search(c, out);
+    if (rc != ATU_M_OK) return rc;
+    rc = atu_rect_search(c, out);
+    return rc;
+}
 
 atu_result_t atu_tune(const atu_band_params_t *p, const atu_hw_t *hw_in)
 {
@@ -342,54 +379,46 @@ atu_result_t atu_tune(const atu_band_params_t *p, const atu_hw_t *hw_in)
 
     int rc;
     atu_point_t best = { 0, 0, 0, 0 };
+    bool done = false;
 
-    /* ---------- Etap 1: ory LsCp ---------- */
+    /* ---------- Etap 1: pełny pipeline ory w LsCp ---------- */
     {
-        atu_point_t c = { 0, 0, 0, 0 };
-        rc = atu_coarse_scan(&ctx, 0, &c);
+        atu_point_t cand = { 0, 0, 0, 0 };
+        rc = atu_full_pipe_ory(&ctx, 0, &cand);
         if (rc == ATU_M_POWER) { result.status = ATU_POWER_TOO_HIGH; return result; }
         if (rc == ATU_M_ABORT) { result.status = ATU_ABORTED;        return result; }
-        best = c;
+
+        best = cand;
+        if (best.rl >= ATU_RL_SKIP_2D) done = true;
     }
 
-    /* ---------- Etap 2: ory CpLs (tylko jeśli LsCp słabe) ---------- */
-    if (best.rl < ATU_RL_HIGH) {
-        atu_point_t c = { 0, 0, 1, 0 };
-        rc = atu_coarse_scan(&ctx, 1, &c);
+    /* ---------- Etap 2: pełny pipeline ory w CpLs ---------- */
+    if (!done) {
+        atu_point_t cand = { 0, 0, 1, 0 };
+        rc = atu_full_pipe_ory(&ctx, 1, &cand);
         if (rc == ATU_M_POWER) { result.status = ATU_POWER_TOO_HIGH; return result; }
         if (rc == ATU_M_ABORT) { result.status = ATU_ABORTED;        return result; }
-        if (c.rl > best.rl) best = c;
+
+        if (cand.rl > best.rl) best = cand;
+        if (best.rl >= ATU_RL_SKIP_2D) done = true;
     }
 
-    /* ---------- Etap 3: fallback 2D w obu konfiguracjach ---------- */
-    if (best.rl < ATU_RL_HIGH) {
+    /* ---------- Etap 3: fallback — pełny pipeline 2D w obu konfiguracjach ---------- */
+    if (!done) {
         /* 2D LsCp */
-        {
-            atu_point_t c = { 0, 0, 0, 0 };
-            rc = atu_coarse_scan_2d(&ctx, 0, &c);
-            if (rc == ATU_M_POWER) { result.status = ATU_POWER_TOO_HIGH; return result; }
-            if (rc == ATU_M_ABORT) { result.status = ATU_ABORTED;        return result; }
-            if (c.rl > best.rl) best = c;
-        }
+        atu_point_t cand = { 0, 0, 0, 0 };
+        rc = atu_full_pipe_2d(&ctx, 0, &cand);
+        if (rc == ATU_M_POWER) { result.status = ATU_POWER_TOO_HIGH; return result; }
+        if (rc == ATU_M_ABORT) { result.status = ATU_ABORTED;        return result; }
+        if (cand.rl > best.rl) best = cand;
+
         /* 2D CpLs */
-        {
-            atu_point_t c = { 0, 0, 1, 0 };
-            rc = atu_coarse_scan_2d(&ctx, 1, &c);
-            if (rc == ATU_M_POWER) { result.status = ATU_POWER_TOO_HIGH; return result; }
-            if (rc == ATU_M_ABORT) { result.status = ATU_ABORTED;        return result; }
-            if (c.rl > best.rl) best = c;
-        }
+        cand.ls = 0; cand.cp = 0; cand.config = 1; cand.rl = 0;
+        rc = atu_full_pipe_2d(&ctx, 1, &cand);
+        if (rc == ATU_M_POWER) { result.status = ATU_POWER_TOO_HIGH; return result; }
+        if (rc == ATU_M_ABORT) { result.status = ATU_ABORTED;        return result; }
+        if (cand.rl > best.rl) best = cand;
     }
-
-    /* ---------- Faza 2: square search ---------- */
-    rc = atu_square_search(&ctx, &best);
-    if (rc == ATU_M_POWER) { result.status = ATU_POWER_TOO_HIGH; return result; }
-    if (rc == ATU_M_ABORT) { result.status = ATU_ABORTED;        return result; }
-
-    /* ---------- Faza 3: przeszukiwania prostokątne ---------- */
-    rc = atu_rect_search(&ctx, &best);
-    if (rc == ATU_M_POWER) { result.status = ATU_POWER_TOO_HIGH; return result; }
-    if (rc == ATU_M_ABORT) { result.status = ATU_ABORTED;        return result; }
 
     /* ---------- Zastosuj wynik ---------- */
     hw_in->set_relays(best.ls, best.cp, best.config);

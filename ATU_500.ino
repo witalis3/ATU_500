@@ -203,22 +203,14 @@ uint16_t readADC_Filtered(uint8_t pin)
 
 void sample_fwd_ref(uint16_t *fwd, uint16_t *rev)
 {
-    uint16_t f = 0, r = 0;
-    for (uint8_t k = 0; k < PK_PWR_LOOPS; k++)
-    {
-        // Wywołanie filtrowanego odczytu ADC zamiast czystego analogRead
-        uint16_t fi = readADC_Filtered(FWD_PIN);
-        uint16_t ri = readADC_Filtered(REF_PIN);
+    /* Podczas strojenia pracujemy na stałej nośnej — nie ma sensu
+     * szukać piku. Jeden filtr medianowy na pin w zupełności wystarcza
+     * (readADC_Filtered wykonuje odrzucenie min/max z 8 próbek). */
+    adc_fwd = readADC_Filtered(FWD_PIN);
+    adc_rev = readADC_Filtered(REF_PIN);
 
-        if (fi > f) f = fi;
-        if (ri > r) r = ri;
-    }
-
-    adc_fwd = f;
-    adc_rev = r;
-
-    if (fwd) *fwd = f;
-    if (rev) *rev = r;
+    if (fwd) *fwd = adc_fwd;
+    if (rev) *rev = adc_rev;
 }
 
 int16_t read_rl(uint16_t adc_fwd_in, uint16_t adc_rev_in,
