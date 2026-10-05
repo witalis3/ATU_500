@@ -6,21 +6,22 @@
  *
  *  Typy algorytmu ATU pochodzą z atu_tune.h.
  */
-
+#define DEBUG
 #ifndef ATU_500_H_
 #define ATU_500_H_
 
-#include <Arduino.h>     /* dla byte */
+#include <Arduino.h>
 #include <stdint.h>
 #include <stdbool.h>
 
 #include "atu_tune.h"
+#include "atu_eeprom.h"
 
 /* ---------------------- Piny sprzętowe --------------------------------- */
-#define DEBUG
+
 #define TUNE_BUTTON_PIN   7    // przycisk TUNE
-#define AUTO_BUTTON_PIN		5	// przycisk trybu AUTO
-#define BYPASS_BUTTON_PIN	6	// przycisk włączenia ominięcia skrzynki ATU: kondensatory odłączone, cewki zwarte -> wszystkie przekaźniki wyłączone
+#define AUTO_BUTTON_PIN   5    // przycisk trybu AUTO
+#define BYPASS_BUTTON_PIN 6    // przycisk włączenia ominięcia skrzynki ATU
 #define FWD_PIN           A7   // wejście ADC do pomiaru fali padającej
 #define REF_PIN           A6   // wejście ADC do pomiaru fali odbitej
 #define SW_PIN            A1   // przełączanie kondensatorów przód/tył IN/OUT
@@ -38,13 +39,14 @@
 /* ---------------------- Funkcje publiczne ------------------------------ */
 
 /* UI / sterowanie */
-void  update_LCD(void);          // ToDo: implementacja
+void  update_LCD(void);
 void  set_sw(byte sw);
 void  update_rel(void);
-void  show_pwr(int Power, int SWR);
+void  show_pwr(void);
 byte  readBandDataPort(void);
-void lcd_prep();
-void led_wr_str(byte row, byte col, char * lan, byte len);
+void  lcd_prep(void);
+void  led_wr_str(uint8_t row, uint8_t col, char *lan, uint8_t len);
+void set_relays_bypass(void);
 
 /* Inicjalizacja mostka sprzętowego dla atu_tune() */
 void  hw_init(void);

@@ -24,11 +24,13 @@
  * rl >= ATU_RL_SKIP_2D, uznajemy wynik za satysfakcjonujący i NIE
  * uruchamiamy fallbacku 2D.
  * 1000 odpowiada RL ~20 dB (SWR ~1,22 w dobrze skalibrowanej skali). */
-#define ATU_RL_SKIP_2D    1000
+#define ATU_RL_SKIP_2D    650
 
 /* Próg "świetny" — używany wyłącznie do logu / statusu (na przyszłość). */
-#define ATU_RL_GOOD       2000
-
+#define ATU_RL_GOOD       1300
+/* Drugi konfiguracji ory (CpLs) NIE pomijamy, chyba że pierwsza dała
+ * naprawdę świetny wynik. 2500 odpowiada SWR ~1.10. */
+#define ATU_RL_SKIP_SECOND   1050
 /* ---------------------- Typy wewnętrzne -------------------------------- */
 
 typedef struct {
@@ -209,7 +211,10 @@ static int atu_coarse_scan(atu_ctx_t *c, uint8_t cfg, atu_point_t *out)
  * Wolniej, ale odporne na fałszywe szczyty. Używane jako fallback. */
 static int atu_coarse_scan_2d(atu_ctx_t *c, uint8_t cfg, atu_point_t *out)
 {
-    const uint8_t step = c->p->min_step * ATU_START_MULT;
+	/* Gęstszy krok 2D powoduje lawinowy wzrost liczby pomiarów
+	 * (na 80 m: 16×16=256). Z krokiem 16× min_step mamy 8×8=64 —
+	 * square+rect i tak zagęszczą wokół znalezionego maksimum. */
+	const uint8_t step = c->p->min_step * 16;
 
     atu_point_t global_best = { 0, 0, cfg, 0 };
     bool any = false;
@@ -387,21 +392,18 @@ atu_result_t atu_tune(const atu_band_params_t *p, const atu_hw_t *hw_in)
         rc = atu_full_pipe_ory(&ctx, 0, &cand);
         if (rc == ATU_M_POWER) { result.status = ATU_POWER_TOO_HIGH; return result; }
         if (rc == ATU_M_ABORT) { result.status = ATU_ABORTED;        return result; }
-
         best = cand;
-        if (best.rl >= ATU_RL_SKIP_2D) done = true;
     }
 
-    /* ---------- Etap 2: pełny pipeline ory w CpLs ---------- */
-    if (!done) {
+    /* ---------- Etap 2: pełny pipeline ory w CpLs (chyba że etap 1 świetny) ---------- */
+    if (best.rl < ATU_RL_SKIP_SECOND) {
         atu_point_t cand = { 0, 0, 1, 0 };
         rc = atu_full_pipe_ory(&ctx, 1, &cand);
         if (rc == ATU_M_POWER) { result.status = ATU_POWER_TOO_HIGH; return result; }
         if (rc == ATU_M_ABORT) { result.status = ATU_ABORTED;        return result; }
-
         if (cand.rl > best.rl) best = cand;
-        if (best.rl >= ATU_RL_SKIP_2D) done = true;
     }
+
 
     /* ---------- Etap 3: fallback — pełny pipeline 2D w obu konfiguracjach ---------- */
     if (!done) {
