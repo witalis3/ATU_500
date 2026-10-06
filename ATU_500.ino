@@ -42,6 +42,8 @@
  * zapisany bank nie daje SWR <= tej wartości, uruchamiane jest pełne
  * strojenie. 1.5 = ~14 dB RL. */
 #define ATU_BANK_ACCEPT_SWR  1.5f
+/* Długie przytrzymanie TUNE (> 1 s) = wymuś pełne strojenie, pomiń banki. */
+#define TUNE_LONGPRESS_MS  1000
 
 #include "Arduino.h"
 #include "ATU_500.h"
@@ -70,6 +72,9 @@ static int  min_for_start = 0x05, max_for_start = 0x00;
 int  forward, forward_max, PWR, SWR, P_max;
 unsigned long czas_22ms, czas_250ms;
 bool t22ms_flag, t250ms_flag, tune_flag;
+static unsigned long tune_press_start_ms  = 0;
+static bool          tune_long_press_fired = false;
+static bool          force_tune_flag       = false;
 byte L_invert = 0;
 
 uint16_t adc_fwd;
@@ -381,11 +386,15 @@ static bool try_stored_banks(byte band, atu_point_t *best_out)
 #endif
 
     if (best_swr <= ATU_BANK_ACCEPT_SWR) {
-        /* Zwycięzca już ustawiony przez measure_swr_for() — wystarczy
-         * zaktualizować zmienne globalne. */
+        /* Wymuś fizyczne przełączenie SW i przekaźników.
+         * Bez resetu SW=0xFF pin SW zostałby na wartości z ostatniego
+         * testu (bug: przekaźniki L/C zmienione, konfiguracja LsCp/CpLs nie). */
+        SW = 0xFF;
+        set_relays(best_pt.ls, best_pt.cp, best_pt.config);
+
         ind = best_pt.ls;
         cap = best_pt.cp;
-        SW  = best_pt.config;
+        /* SW ustawione przez set_sw() wewnątrz set_relays() */
 
         if (best_out) *best_out = best_pt;
         return true;
@@ -529,14 +538,12 @@ void loop()
 
     if (t22ms_flag)
     {
-        if (tune_flag)
-        {
+        if (tune_flag) {
             byte tune_band = current_band;
 
-            /* Krok 1: spróbuj wszystkich zapisanych banków. Jeśli któryś
-             * daje akceptowalny SWR — koniec, nie stroimy. */
             atu_point_t stored;
-            if (try_stored_banks(tune_band, &stored)) {
+            if (!force_tune_flag && try_stored_banks(tune_band, &stored)) {
+
 #ifdef DEBUG
                 Serial.print("Zastosowano zapisany bank: Ls=");
                 Serial.print(stored.ls);
@@ -577,6 +584,7 @@ void loop()
             }
             tune_flag = false;
         }
+            force_tune_flag = false;
         } else if (!bypass_flag) {
             /* W trybie BYPASS nie odtwarzamy stanu — przekaźniki
              * są świadomie wyłączone. */
@@ -600,24 +608,48 @@ void loop()
         /* --- TUNE: start tylko gdy nie stroimy i nie jesteśmy w BYPASS --- */
         tune_b.update();
 
-#ifdef DEBUG
-        if (tune_b.read() == LOW) {
-            Serial.println("TUNE: przycisk wcisniety (read=LOW)");
-        }
-#endif
-
+        /* ---- Detekcja krótkiego / długiego wciśnięcia TUNE ----
+         * Krótkie (< 1 s) → normalne (banki + ewentualne strojenie).
+         * Długie (>= 1 s) → wymuś pełne strojenie (pomiń banki).
+         * Start dopiero przy zwolnieniu (dla krótkiego) lub po
+         * przekroczeniu progu 1 s (dla długiego). */
         if (tune_b.fell()) {
+            tune_press_start_ms   = millis();
+            tune_long_press_fired = false;
+        }
+
+        if (tune_b.read() == LOW) {
+            /* aktualnie wciśnięty */
+            if (tune_press_start_ms != 0 && !tune_long_press_fired) {
+                unsigned long held = millis() - tune_press_start_ms;
+                if (held >= TUNE_LONGPRESS_MS) {
+                    tune_long_press_fired = true;
+                    if (!tune_flag && !bypass_flag) {
+                        force_tune_flag = true;
+                        tune_flag       = true;
 #ifdef DEBUG
-            Serial.println("TUNE: fell()");
+                        Serial.println("TUNE: dlugie przytrzymanie -> force tune");
 #endif
-            if (!tune_flag && !bypass_flag) {
-#ifdef DEBUG
-                Serial.println("TUNE: start strojenia");
-#endif
-                tune_flag = true;
+                    }
+                }
             }
+        } else {
+            /* zwolniony */
+            if (tune_press_start_ms != 0 && !tune_long_press_fired) {
+                unsigned long held = millis() - tune_press_start_ms;
+                if (held > 0 && held < TUNE_LONGPRESS_MS
+                    && !tune_flag && !bypass_flag) {
+#ifdef DEBUG
+                    Serial.println("TUNE: krotkie wcisniecie -> normal tune");
+#endif
+                    tune_flag = true;
+                }
+            }
+            tune_press_start_ms   = 0;
+            tune_long_press_fired = false;
         }
         t22ms_flag = false;
+
     }
     if (t250ms_flag) {
         show_pwr();
