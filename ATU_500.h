@@ -44,7 +44,6 @@ void  set_sw(byte sw);
 void  update_rel(void);
 void  show_pwr(void);
 byte  readBandDataPort(void);
-void  lcd_prep(void);
 void  led_wr_str(uint8_t row, uint8_t col, char *lan, uint8_t len);
 void set_relays_bypass(void);
 

@@ -141,12 +141,17 @@ static int atu_measure(atu_ctx_t *c, uint8_t cfg,
     uint16_t fwd = 0, rev = 0;
     c->hw->sample_fwd_ref(&fwd, &rev);
 
-    if (!c->hw->power_ok())               return ATU_M_POWER;
-    if (c->hw->abort_requested())         return ATU_M_ABORT;
+    /* power_ok() może blokować (czekanie na właściwą moc) i próbkować
+     * w pętli. Zwraca false tylko gdy operator nacisnął TUNE. */
+    if (!c->hw->power_ok())               return ATU_M_ABORT;
+
+    /* Odśwież fwd/rev — power_ok() mógł próbkować wielokrotnie. */
+    c->hw->sample_fwd_ref(&fwd, &rev);
 
     float rl_db_val = 0.0f;
     float swr_val   = 99.9f;
     int16_t r = c->hw->read_rl(fwd, rev, &rl_db_val, &swr_val);
+
     if (r < 0) return ATU_M_ABORT;
 
     /* Metryka: rl_db * 100 (0..4000) — większa = lepsze dopasowanie */

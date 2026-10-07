@@ -35,6 +35,8 @@
  *        - DEBUG włączony na stałe dla diagnostyki
  *    1.8	(2026-10-05)
  *    	  - Banki i FIFO w EEPROM
+ *    	  - strojenie pod warunkiem odpowiedniej mocy
+ *    	  - wyświetlanie Cp i Ls oraz wskaźnika dla Bypass
  */
 
 #define DEBUG
@@ -44,6 +46,16 @@
 #define ATU_BANK_ACCEPT_SWR  1.5f
 /* Długie przytrzymanie TUNE (> 1 s) = wymuś pełne strojenie, pomiń banki. */
 #define TUNE_LONGPRESS_MS  1000
+/* Pojemności i indukcyjności poszczególnych przekaźników. */
+static const uint16_t CAP_PF[8] = { 10, 22, 44, 94, 200, 440, 940, 1820 };
+static const uint16_t IND_NH[7] = { 50, 100, 220, 450, 1000, 2200, 4400 };
+/* Progi mocy na linii (W) podczas strojenia.
+ * Poniżej MIN — ATU czeka, wyświetla "Zwieksz moc".
+ * Powyżej MAX — ATU czeka, wyświetla "Zmniejsz moc". */
+#define ATU_TUNE_POWER_MIN_W    10.0f
+#define ATU_TUNE_POWER_MAX_W  250.0f
+/* Czas wygaszenia podświetlenia LCD po ustaniu aktywności (ms). */
+#define LCD_BACKLIGHT_TIMEOUT_MS  10000UL
 
 #include "Arduino.h"
 #include "ATU_500.h"
@@ -75,6 +87,18 @@ bool t22ms_flag, t250ms_flag, tune_flag;
 static unsigned long tune_press_start_ms  = 0;
 static bool          tune_long_press_fired = false;
 static bool          force_tune_flag       = false;
+/* Ustawiane, gdy TUNE zostanie naciśnięty w trakcie strojenia. Wykrywane
+ * wewnątrz abort_requested()/power_ok(); widoczne dla kolejnych wywołań. */
+static bool tune_abort_flag = false;
+static bool          lcd_backlight_on = true;
+static unsigned long lcd_backlight_last_activity_ms = 0;
+/* Zapamiętany stan L/C/cfg z chwili wejścia w BYPASS — przywracany
+ * przy wyjściu, żeby BYPASS nie gubił ustawienia wybranego przez TUNE. */
+static uint8_t bypass_saved_ind = 0;
+static uint8_t bypass_saved_cap = 0;
+static uint8_t bypass_saved_sw  = 0;
+static uint8_t bypass_saved_band = 0xFF;
+
 byte L_invert = 0;
 
 uint16_t adc_fwd;
@@ -255,7 +279,7 @@ int16_t read_rl(uint16_t adc_fwd_in, uint16_t adc_rev_in,
      * liniowym, czy na kolanie. correction() stosujemy tylko do
      * pomiaru mocy (bezwzględny poziom FWD). */
 
-    if (adc_fwd_in < 100) {           /* za mało sygnału do wiarygodnego SWR */
+    if (adc_fwd_in < 50) {           /* za mało sygnału do wiarygodnego SWR */
         *rl_db_out = 0.0f;
         *swr_out   = 99.9f;
         return -1;
@@ -274,11 +298,14 @@ int16_t read_rl(uint16_t adc_fwd_in, uint16_t adc_rev_in,
 bool abort_requested(void)
 {
     if (!tune_flag) return false;
+    if (tune_abort_flag) return true;
+
     tune_b.update();
     if (tune_b.fell()) {
 #ifdef DEBUG
         Serial.println("abort_requested: TUNE -> abort");
 #endif
+        tune_abort_flag = true;
         return true;
     }
     return false;
@@ -291,28 +318,46 @@ void delay_ms(uint16_t ms)
 
 bool power_ok(void)
 {
-    /* Przekaźniki w Twoim ATU są na 500 W, więc 250 W to bezpieczny margines.
-     * Wyższy próg eliminuje fałszywe przerwanie strojenia, gdy napięcie
-     * na couplerze rośnie rezonansowo w pewnych konfiguracjach LC. */
-    const float MAX_TUNE_POWER_W = 250.0f;
-    float v_fwd_det  = adc_to_v_rf(adc_fwd);              /* V, przed dzielnikiem */
-    float v_fwd_line = v_fwd_det * K_DIVIDER * K_MULT;    /* V, na linii          */
-    float p          = (v_fwd_line * v_fwd_line) / 100.0f;
+    /* Blokująca weryfikacja mocy. Czeka, aż moc znajdzie się
+     * w [ATU_TUNE_POWER_MIN_W, ATU_TUNE_POWER_MAX_W).
+     * Wyświetla komunikat na LCD; próbkuje w pętli.
+     * Zwraca true, gdy moc OK. false tylko gdy TUNE przerwie. */
+    while (1) {
+        if (abort_requested()) return false;
+
+        float v_fwd_det  = adc_to_v_rf(adc_fwd);
+        float v_fwd_line = v_fwd_det * K_DIVIDER * K_MULT;
+        float p          = (v_fwd_line * v_fwd_line) / 100.0f;
 
 #ifdef DEBUG
-    Serial.print("power_ok: fwd=");
-    Serial.print(adc_fwd);
-    Serial.print(" rev=");
-    Serial.print(adc_rev);
-    Serial.print(" v_det=");
-    Serial.print(v_fwd_det, 3);
-    Serial.print(" p=");
-    Serial.print(p, 1);
-    Serial.print(" -> ");
-    Serial.println(((v_fwd_det > 0.10f) && (p < MAX_TUNE_POWER_W)) ? "OK" : "FAIL");
+        Serial.print("power_ok: fwd=");
+        Serial.print(adc_fwd);
+        Serial.print(" p=");
+        Serial.print(p, 1);
+        Serial.print(" -> ");
+        Serial.println((p >= ATU_TUNE_POWER_MIN_W && p < ATU_TUNE_POWER_MAX_W)
+                       ? "OK"
+                       : (p < ATU_TUNE_POWER_MIN_W ? "LOW" : "HIGH"));
 #endif
 
-    return (v_fwd_det > 0.10f) && (p < MAX_TUNE_POWER_W);
+        if (p >= ATU_TUNE_POWER_MIN_W && p < ATU_TUNE_POWER_MAX_W) {
+            return true;
+        }
+
+        /* Komunikat + aktualna moc na LCD. */
+        lcd.setCursor(0, 0);
+        lcd.print(p < ATU_TUNE_POWER_MIN_W ? "Zwieksz moc     "
+                                            : "Zmniejsz moc    ");
+        lcd.setCursor(0, 1);
+        lcd.print("P=");
+        if (p < 10.0f)       lcd.print(p, 2);
+        else if (p < 100.0f) lcd.print(p, 1);
+        else                 lcd.print((int)p);
+        lcd.print("W   ");
+
+        delay(50);
+        sample_fwd_ref(NULL, NULL);   /* odśwież adc_fwd/adc_rev */
+    }
 }
 
 void hw_init(void)
@@ -411,7 +456,8 @@ void setup()
     lcd.init();
     lcd.noCursor();
     lcd.backlight();
-    lcd_prep();
+    lcd_backlight_last_activity_ms = millis();
+
     eeprom_begin();
 #ifdef DEBUG
     Serial.begin(115200);
@@ -441,10 +487,10 @@ void setup()
 
     hw_init();
 
+    lcd.setCursor(0, 0);
+    lcd.print("ATU-500");
     delay(500);
-    lcd.noBacklight();
-    delay(200);
-    lcd.backlight();
+    lcd.clear();
 
     czas_22ms  = millis();
     czas_250ms = millis();
@@ -459,9 +505,11 @@ void loop()
             current_band = new_band;
             atu_point_t stored;
             if (eeprom_load(current_band, &stored)) {
-                ind = stored.ls;
-                cap = stored.cp;
                 if (!bypass_flag) {
+                    /* Nie ruszamy ind/cap w trakcie BYPASS — użytkownik
+                     * wróci z BYPASS i przywróci zapamiętany stan. */
+                    ind = stored.ls;
+                    cap = stored.cp;
                     set_relays(stored.ls, stored.cp, stored.config);
                 }
 #ifdef DEBUG
@@ -502,16 +550,18 @@ void loop()
 
     long czas = millis();
 
-    if (czas - czas_22ms > CZAS_22MS) {
-        t22ms_flag = true;
-        czas_22ms  = czas;
+    if (czas - czas_22ms > CZAS_22MS)
+    {
+        if (czas - czas_22ms > CZAS_22MS) {
+            t22ms_flag = true;
+            czas_22ms  = czas;
 
-        uint16_t f = readADC_Filtered(FWD_PIN);
-        uint16_t r = readADC_Filtered(REF_PIN);
-        adc_fwd = f;
-        adc_rev = r;
-        bool jest_rl = read_rl(f, r, &rl_db, &swr);
-        (void)jest_rl;
+            uint16_t f = readADC_Filtered(FWD_PIN);
+            uint16_t r = readADC_Filtered(REF_PIN);
+            adc_fwd = f;
+            adc_rev = r;
+            bool jest_rl = read_rl(f, r, &rl_db, &swr);
+            (void)jest_rl;
 #ifdef DEBUG
     {
         static unsigned long last_rl = 0;
@@ -528,7 +578,33 @@ void loop()
         }
     }
 #endif
-        (void)jest_rl;
+
+            /* --- Sterowanie podświetleniem LCD ---
+             * Włączone gdy:
+             *   - trwa strojenie (tune_flag), albo
+             *   - jest nadawanie (moc >= progu MIN), albo
+             *   - nie minęło LCD_BACKLIGHT_TIMEOUT_MS od ostatniej aktywności. */
+            {
+                float v_fwd  = adc_to_v_rf(adc_fwd);
+                float v_line = v_fwd * K_DIVIDER * K_MULT;
+                float p_w    = (v_line * v_line) / 100.0f;
+
+                bool activity = tune_flag || (p_w >= ATU_TUNE_POWER_MIN_W);
+                if (activity) {
+                    lcd_backlight_last_activity_ms = millis();
+                }
+
+                bool want_on = activity
+                    || ((millis() - lcd_backlight_last_activity_ms)
+                        < LCD_BACKLIGHT_TIMEOUT_MS);
+
+                if (want_on != lcd_backlight_on) {
+                    lcd_backlight_on = want_on;
+                    if (want_on) lcd.backlight();
+                    else         lcd.noBacklight();
+                }
+            }
+        }
     }
 
     if (czas - czas_250ms > CZAS_250MS) {
@@ -596,12 +672,42 @@ void loop()
         if (bypass_b.fell() && !tune_flag) {
             bypass_flag = !bypass_flag;
             if (bypass_flag) {
+                /* Zapamiętaj stan, potem wyłącz przekaźniki.
+                 * ind=cap=0 dla poprawnego wyświetlania na LCD
+                 * (fizyczne przekaźniki są OFF). */
+                bypass_saved_band = current_band;
+                bypass_saved_ind  = ind;
+                bypass_saved_cap  = cap;
+                bypass_saved_sw   = SW;
                 set_relays_bypass();
+                ind = 0;
+                cap = 0;
             } else {
-                update_rel();          /* przywróć stan sprzed BYPASS */
+                /* Wyjście z BYPASS.
+                 * - jeśli pasmo się nie zmieniło: przywróć zapamiętany stan
+                 * - jeśli pasmo się zmieniło: załaduj bank 0 z EEPROM dla
+                 *   NOWEGO pasma (stary zapis dotyczył innego pasma) */
+                if (current_band == bypass_saved_band) {
+                    ind = bypass_saved_ind;
+                    cap = bypass_saved_cap;
+                    SW  = 0xFF;
+                    set_relays(ind, cap, bypass_saved_sw);
+                } else {
+                    atu_point_t p;
+                    if (eeprom_load(current_band, &p)) {
+                        ind = p.ls;
+                        cap = p.cp;
+                        SW  = 0xFF;
+                        set_relays(ind, cap, p.config);
 #ifdef DEBUG
-                Serial.println("BYPASS: off, przekaźniki przywrócone");
+                        Serial.println("BYPASS off po zmianie pasma: zaladowano bank 0");
 #endif
+                    } else {
+                        /* Brak wpisu — pozostaw wyłączone */
+                        ind = 0; cap = 0; SW = 0xFF;
+                        set_relays(0, 0, 0);
+                    }
+                }
             }
         }
 
@@ -619,7 +725,6 @@ void loop()
         }
 
         if (tune_b.read() == LOW) {
-            /* aktualnie wciśnięty */
             if (tune_press_start_ms != 0 && !tune_long_press_fired) {
                 unsigned long held = millis() - tune_press_start_ms;
                 if (held >= TUNE_LONGPRESS_MS) {
@@ -627,27 +732,23 @@ void loop()
                     if (!tune_flag && !bypass_flag) {
                         force_tune_flag = true;
                         tune_flag       = true;
-#ifdef DEBUG
-                        Serial.println("TUNE: dlugie przytrzymanie -> force tune");
-#endif
+                        tune_abort_flag = false;   /* <-- dodane */
                     }
                 }
             }
         } else {
-            /* zwolniony */
             if (tune_press_start_ms != 0 && !tune_long_press_fired) {
                 unsigned long held = millis() - tune_press_start_ms;
                 if (held > 0 && held < TUNE_LONGPRESS_MS
                     && !tune_flag && !bypass_flag) {
-#ifdef DEBUG
-                    Serial.println("TUNE: krotkie wcisniecie -> normal tune");
-#endif
                     tune_flag = true;
+                    tune_abort_flag = false;       /* <-- dodane */
                 }
             }
             tune_press_start_ms   = 0;
             tune_long_press_fired = false;
         }
+
         t22ms_flag = false;
 
     }
@@ -691,50 +792,143 @@ void update_rel(void)
 
 void update_LCD(void) { /* ToDo */ }
 
+/* Sumuj pojemność z aktualnie załączonych bitów (Cap1..Cap8). */
+static uint16_t compute_cp_pf(uint8_t bits)
+{
+    uint16_t total = 0;
+    for (uint8_t i = 0; i < 8; i++) {
+        if (bits & (1u << i)) total += CAP_PF[i];
+    }
+    return total;
+}
+
+/* Sumuj indukcyjność z aktualnie załączonych bitów (Ind1..Ind7). */
+static uint16_t compute_ls_nh(uint8_t bits)
+{
+    uint16_t total = 0;
+    for (uint8_t i = 0; i < 7; i++) {
+        if (bits & (1u << i)) total += IND_NH[i];
+    }
+    return total;
+}
+
+/* Wypisz pojemność jako 6-znakowe pole: "3570pF", " 240pF", "  10pF". */
+static void print_cp_pf(uint16_t pf)
+{
+    char buf[8];
+    uint8_t n = 0;
+    if (pf >= 1000) {
+        buf[n++] = '0' + (pf / 1000) % 10;
+        buf[n++] = '0' + (pf / 100) % 10;
+        buf[n++] = '0' + (pf / 10) % 10;
+        buf[n++] = '0' + pf % 10;
+    } else if (pf >= 100) {
+        buf[n++] = ' ';
+        buf[n++] = '0' + (pf / 100) % 10;
+        buf[n++] = '0' + (pf / 10) % 10;
+        buf[n++] = '0' + pf % 10;
+    } else if (pf >= 10) {
+        buf[n++] = ' ';
+        buf[n++] = ' ';
+        buf[n++] = '0' + (pf / 10) % 10;
+        buf[n++] = '0' + pf % 10;
+    } else {
+        buf[n++] = ' ';
+        buf[n++] = ' ';
+        buf[n++] = ' ';
+        buf[n++] = '0' + pf;
+    }
+    buf[n++] = 'p';
+    buf[n++] = 'F';
+    buf[n] = '\0';
+    lcd.print(buf);
+}
+
+/* Wypisz indukcyjność jako 6-znakowe pole: "8.42uH", "0.05uH". */
+static void print_ls_uh(uint16_t nh)
+{
+    uint16_t whole = nh / 1000;
+    uint16_t frac  = (nh % 1000) / 10;   /* dwie cyfry po przecinku */
+    char buf[10];
+    uint8_t n = 0;
+    if (whole >= 10) {
+        buf[n++] = '0' + (whole / 10);
+    }
+    buf[n++] = '0' + (whole % 10);
+    buf[n++] = '.';
+    buf[n++] = '0' + (frac / 10);
+    buf[n++] = '0' + (frac % 10);
+    buf[n++] = 'u';
+    buf[n++] = 'H';
+    buf[n] = '\0';
+    lcd.print(buf);
+}
+
 void show_pwr(void)
 {
-#ifdef DEBUG
-    static unsigned long last_pwr_dbg = 0;
-    if (millis() - last_pwr_dbg > 500) {
-        last_pwr_dbg = millis();
-        float v_fwd_dbg  = adc_to_v_rf(adc_fwd);
-        float v_line_dbg = v_fwd_dbg * K_DIVIDER * K_MULT;
-        float p_dbg      = (v_line_dbg * v_line_dbg) / 100.0f;
-        Serial.print("PWR: adc=");
-        Serial.print(adc_fwd);
-        Serial.print(" v_det=");
-        Serial.print(v_fwd_dbg, 3);
-        Serial.print(" v_line=");
-        Serial.print(v_line_dbg, 1);
-        Serial.print(" p=");
-        Serial.println(p_dbg, 1);
-    }
-#endif
-
-    /* PWR liczony z adc_fwd przez kalibrację (bezwzględny poziom) */
     float v_fwd  = adc_to_v_rf(adc_fwd);
     float v_line = v_fwd * K_DIVIDER * K_MULT;
     float p_w    = (v_line * v_line) / 100.0f;
 
-    /* SWR bierzemy z globalnej zmiennej — policzonej raz w bloku 22 ms
-     * przez read_rl(). To gwarantuje, że LCD pokazuje to samo, co
-     * algorytm strojenia i log. */
     float swr_val = swr;
-    if (swr_val < 1.0f) swr_val = 1.0f;      /* zabezpieczenie */
+    if (swr_val < 1.0f)  swr_val = 1.0f;
     if (swr_val > 99.9f) swr_val = 99.9f;
 
+    uint16_t cp_pf = compute_cp_pf(cap);
+    uint16_t ls_nh = compute_ls_nh(ind);
+
+    /* --- Górna linia: PWR=XXXW_ VALUE --- */
     lcd.setCursor(0, 0);
     lcd.print("PWR=");
-    if (p_w >= 100.0f)     lcd.print((int)p_w);
-    else if (p_w >= 10.0f) lcd.print(p_w, 1);
-    else                   lcd.print(p_w, 2);
-    lcd.print("W   ");
+    {
+        int p_int = (int)(p_w + 0.5f);
+        if (p_int > 999) p_int = 999;
+        if (p_int < 0)   p_int = 0;
+        if (p_int >= 100) {
+            lcd.print((char)('0' + (p_int / 100) % 10));
+            lcd.print((char)('0' + (p_int / 10) % 10));
+            lcd.print((char)('0' + p_int % 10));
+        } else if (p_int >= 10) {
+            lcd.print(' ');
+            lcd.print((char)('0' + (p_int / 10) % 10));
+            lcd.print((char)('0' + p_int % 10));
+        } else {
+            lcd.print(' ');
+            lcd.print(' ');
+            lcd.print((char)('0' + p_int));
+        }
+        lcd.print('W');
+    }
+    lcd.print(bypass_flag ? "_" : " ");   /* wskaźnik BYPASS */
+    lcd.print(' ');
+    if (SW == 0) {
+        print_ls_uh(ls_nh);               /* LsCp: Ls na górze */
+    } else {
+        print_cp_pf(cp_pf);               /* CpLs: Cp na górze */
+    }
 
+    /* --- Dolna linia: SWR=X.XX  VALUE --- */
     lcd.setCursor(0, 1);
     lcd.print("SWR=");
-    if (swr_val >= 10.0f) lcd.print(swr_val, 1);
-    else                  lcd.print(swr_val, 2);
-    lcd.print("    ");
+    if (swr_val >= 10.0f) {
+        int s10 = (int)(swr_val * 10.0f + 0.5f);
+        lcd.print((char)('0' + (s10 / 100) % 10));
+        lcd.print((char)('0' + (s10 / 10) % 10));
+        lcd.print('.');
+        lcd.print((char)('0' + s10 % 10));
+    } else {
+        int s100 = (int)(swr_val * 100.0f + 0.5f);
+        lcd.print((char)('0' + (s100 / 100) % 10));
+        lcd.print('.');
+        lcd.print((char)('0' + (s100 / 10) % 10));
+        lcd.print((char)('0' + s100 % 10));
+    }
+    lcd.print("  ");
+    if (SW == 0) {
+        print_cp_pf(cp_pf);               /* LsCp: Cp na dole */
+    } else {
+        print_ls_uh(ls_nh);               /* CpLs: Ls na dole */
+    }
 }
 
 /* =========================================================================
@@ -796,15 +990,6 @@ byte readBandDataPort(void)
         default: break;
     }
     return kod;
-}
-
-void lcd_prep(void)
-{
-    lcd.print("ATU-500 start");
-    delay(150);
-    led_wr_str(0, 0, "PWR=  0W", 8);
-    led_wr_str(1, 0, "SWR=0.00", 8);
-    if (Auto) led_wr_str(0, 8, ".", 1);
 }
 
 void led_wr_str(uint8_t row, uint8_t col, char *lan, uint8_t len)
