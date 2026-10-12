@@ -37,6 +37,7 @@
  *    	  - Banki i FIFO w EEPROM
  *    	  - strojenie pod warunkiem odpowiedniej mocy
  *    	  - wyświetlanie Cp i Ls oraz wskaźnika dla Bypass
+ *    	  - obsługa diod LED czerwonej i zielonej
  */
 
 #define DEBUG
@@ -492,6 +493,12 @@ void setup()
     delay(500);
     lcd.clear();
 
+    /* Diody statusu SWR — aktywne w stanie niskim (anody do +5V).
+     * Na start obie zgaszone. */
+    pinMode(GREEN_LED_PIN, OUTPUT);
+    pinMode(RED_LED_PIN, OUTPUT);
+    digitalWrite(GREEN_LED_PIN, HIGH);
+    digitalWrite(RED_LED_PIN, HIGH);
     czas_22ms  = millis();
     czas_250ms = millis();
 }
@@ -550,62 +557,83 @@ void loop()
 
     long czas = millis();
 
-    if (czas - czas_22ms > CZAS_22MS)
-    {
-        if (czas - czas_22ms > CZAS_22MS) {
-            t22ms_flag = true;
-            czas_22ms  = czas;
+	if (czas - czas_22ms > CZAS_22MS) {
+		t22ms_flag = true;
+		czas_22ms  = czas;
 
-            uint16_t f = readADC_Filtered(FWD_PIN);
-            uint16_t r = readADC_Filtered(REF_PIN);
-            adc_fwd = f;
-            adc_rev = r;
-            bool jest_rl = read_rl(f, r, &rl_db, &swr);
-            (void)jest_rl;
+        uint16_t f = readADC_Filtered(FWD_PIN);
+        uint16_t r = readADC_Filtered(REF_PIN);
+        adc_fwd = f;
+        adc_rev = r;
+        int16_t rl_rc = read_rl(f, r, &rl_db, &swr);
+
+        /* Diody statusu SWR — reagują razem z LCD.
+         * rl_rc == 0  → pomiar prawidłowy
+         * swr < 99    → sygnał powyżej progu czułości */
+        bool has_rf = (rl_rc == 0) && (swr < 99.0f);
+        update_leds(swr, has_rf);
+
 #ifdef DEBUG
-    {
-        static unsigned long last_rl = 0;
-        if (millis() - last_rl > 500) {
-            last_rl = millis();
-            Serial.print("RL: fwd=");
-            Serial.print(adc_fwd);
-            Serial.print(" rev=");
-            Serial.print(adc_rev);
-            Serial.print(" rl_db=");
-            Serial.print(rl_db, 1);
+        static unsigned long last_led_dbg = 0;
+        if (millis() - last_led_dbg > 500) {
+            last_led_dbg = millis();
+            Serial.print("LED: rl_rc=");
+            Serial.print(rl_rc);
             Serial.print(" swr=");
-            Serial.println(swr, 2);
+            Serial.print(swr, 2);
+            Serial.print(" has_rf=");
+            Serial.print(has_rf ? 1 : 0);
+            Serial.print(" G=");
+            Serial.print(digitalRead(GREEN_LED_PIN));
+            Serial.print(" R=");
+            Serial.println(digitalRead(RED_LED_PIN));
         }
-    }
 #endif
 
-            /* --- Sterowanie podświetleniem LCD ---
-             * Włączone gdy:
-             *   - trwa strojenie (tune_flag), albo
-             *   - jest nadawanie (moc >= progu MIN), albo
-             *   - nie minęło LCD_BACKLIGHT_TIMEOUT_MS od ostatniej aktywności. */
-            {
-                float v_fwd  = adc_to_v_rf(adc_fwd);
-                float v_line = v_fwd * K_DIVIDER * K_MULT;
-                float p_w    = (v_line * v_line) / 100.0f;
+#ifdef DEBUG
+{
+	static unsigned long last_rl = 0;
+	if (millis() - last_rl > 500) {
+		last_rl = millis();
+		Serial.print("RL: fwd=");
+		Serial.print(adc_fwd);
+		Serial.print(" rev=");
+		Serial.print(adc_rev);
+		Serial.print(" rl_db=");
+		Serial.print(rl_db, 1);
+		Serial.print(" swr=");
+		Serial.println(swr, 2);
+	}
+}
+#endif
 
-                bool activity = tune_flag || (p_w >= ATU_TUNE_POWER_MIN_W);
-                if (activity) {
-                    lcd_backlight_last_activity_ms = millis();
-                }
+		/* --- Sterowanie podświetleniem LCD ---
+		 * Włączone gdy:
+		 *   - trwa strojenie (tune_flag), albo
+		 *   - jest nadawanie (moc >= progu MIN), albo
+		 *   - nie minęło LCD_BACKLIGHT_TIMEOUT_MS od ostatniej aktywności. */
+		{
+			float v_fwd  = adc_to_v_rf(adc_fwd);
+			float v_line = v_fwd * K_DIVIDER * K_MULT;
+			float p_w    = (v_line * v_line) / 100.0f;
 
-                bool want_on = activity
-                    || ((millis() - lcd_backlight_last_activity_ms)
-                        < LCD_BACKLIGHT_TIMEOUT_MS);
+			bool activity = tune_flag || (p_w >= ATU_TUNE_POWER_MIN_W);
+			if (activity) {
+				lcd_backlight_last_activity_ms = millis();
+			}
 
-                if (want_on != lcd_backlight_on) {
-                    lcd_backlight_on = want_on;
-                    if (want_on) lcd.backlight();
-                    else         lcd.noBacklight();
-                }
-            }
-        }
-    }
+			bool want_on = activity
+				|| ((millis() - lcd_backlight_last_activity_ms)
+					< LCD_BACKLIGHT_TIMEOUT_MS);
+
+			if (want_on != lcd_backlight_on) {
+				lcd_backlight_on = want_on;
+				if (want_on) lcd.backlight();
+				else         lcd.noBacklight();
+			}
+		}
+	}
+
 
     if (czas - czas_250ms > CZAS_250MS) {
         t250ms_flag = true;
@@ -862,6 +890,29 @@ static void print_ls_uh(uint16_t nh)
     buf[n++] = 'H';
     buf[n] = '\0';
     lcd.print(buf);
+}
+
+/* Aktualizacja diod statusu SWR.
+ *   swr_val   — aktualny SWR (99.9 gdy brak sygnału)
+ *   has_rf    — czy jest wystarczający sygnał do wiarygodnego pomiaru
+ * Diody aktywne w stanie niskim (anody do +5V). */
+static void update_leds(float swr_val, bool has_rf)
+{
+    if (!has_rf) {
+        digitalWrite(GREEN_LED_PIN, HIGH);   /* OFF */
+        digitalWrite(RED_LED_PIN,   HIGH);   /* OFF */
+        return;
+    }
+    if (swr_val < 1.5f) {
+        digitalWrite(GREEN_LED_PIN, LOW);    /* ON  */
+        digitalWrite(RED_LED_PIN,   HIGH);   /* OFF */
+    } else if (swr_val <= 3.0f) {
+        digitalWrite(GREEN_LED_PIN, LOW);    /* ON  */
+        digitalWrite(RED_LED_PIN,   LOW);    /* ON  */
+    } else {
+        digitalWrite(GREEN_LED_PIN, HIGH);   /* OFF */
+        digitalWrite(RED_LED_PIN,   LOW);    /* ON  */
+    }
 }
 
 void show_pwr(void)
