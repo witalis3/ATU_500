@@ -38,6 +38,7 @@
  *    	  - strojenie pod warunkiem odpowiedniej mocy
  *    	  - wyświetlanie Cp i Ls oraz wskaźnika dla Bypass
  *    	  - obsługa diod LED czerwonej i zielonej
+ *    	  - ustawiany config 0 (u mnie jest 1)
  */
 
 #define DEBUG
@@ -573,7 +574,7 @@ void loop()
         bool has_rf = (rl_rc == 0) && (swr < 99.0f);
         update_leds(swr, has_rf);
 
-#ifdef DEBUG
+#ifdef LED_DEBUG
         static unsigned long last_led_dbg = 0;
         if (millis() - last_led_dbg > 500) {
             last_led_dbg = millis();
@@ -661,7 +662,8 @@ void loop()
                 /* Krok 2: pełne strojenie od zera. */
                 ind = 0;
                 cap = 0;
-                set_relays(0, 0, 0);
+
+                set_relays(0, 0, CONFIG_LSCP);   // było: set_relays(0, 0, 0);
 
 #ifdef DEBUG
                 Serial.println("TUNE: brak pasujacego banku -> atu_tune()");
@@ -733,7 +735,7 @@ void loop()
                     } else {
                         /* Brak wpisu — pozostaw wyłączone */
                         ind = 0; cap = 0; SW = 0xFF;
-                        set_relays(0, 0, 0);
+                        set_relays(0, 0, CONFIG_LSCP);   // było: set_relays(0, 0, 0);
                     }
                 }
             }
@@ -952,11 +954,12 @@ void show_pwr(void)
     }
     lcd.print(bypass_flag ? "_" : " ");   /* wskaźnik BYPASS */
     lcd.print(' ');
-    if (SW == 0) {
-        print_ls_uh(ls_nh);               /* LsCp: Ls na górze */
-    } else {
-        print_cp_pf(cp_pf);               /* CpLs: Cp na górze */
-    }
+
+    if (SW == CONFIG_LSCP) {
+            print_ls_uh(ls_nh);
+        } else {
+            print_cp_pf(cp_pf);
+        }
 
     /* --- Dolna linia: SWR=X.XX  VALUE --- */
     lcd.setCursor(0, 1);
@@ -975,11 +978,13 @@ void show_pwr(void)
         lcd.print((char)('0' + s100 % 10));
     }
     lcd.print("  ");
-    if (SW == 0) {
-        print_cp_pf(cp_pf);               /* LsCp: Cp na dole */
-    } else {
-        print_ls_uh(ls_nh);               /* CpLs: Ls na dole */
-    }
+
+    if (SW == CONFIG_LSCP) {
+            print_cp_pf(cp_pf);
+        } else {
+            print_ls_uh(ls_nh);
+        }
+
 }
 
 /* =========================================================================

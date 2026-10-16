@@ -14,6 +14,11 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+/* Konfiguracja sieci L.
+ * Uwaga sprzętowa: w tym ATU LsCp odpowiada ZAŁĄCZONEMU przekaźnikowi
+ * (SW_PIN = HIGH), a CpLs — wyłączonemu (SW_PIN = LOW). */
+#define CONFIG_LSCP   1
+#define CONFIG_CPLS   0
 
 /* ---------------------- Typy publiczne --------------------------------- */
 

@@ -393,8 +393,9 @@ atu_result_t atu_tune(const atu_band_params_t *p, const atu_hw_t *hw_in)
 
     /* ---------- Etap 1: pełny pipeline ory w LsCp ---------- */
     {
-        atu_point_t cand = { 0, 0, 0, 0 };
-        rc = atu_full_pipe_ory(&ctx, 0, &cand);
+    	atu_point_t cand = { 0, 0, CONFIG_LSCP, 0 };
+    	rc = atu_full_pipe_ory(&ctx, CONFIG_LSCP, &cand);
+
         if (rc == ATU_M_POWER) { result.status = ATU_POWER_TOO_HIGH; return result; }
         if (rc == ATU_M_ABORT) { result.status = ATU_ABORTED;        return result; }
         best = cand;
@@ -402,8 +403,9 @@ atu_result_t atu_tune(const atu_band_params_t *p, const atu_hw_t *hw_in)
 
     /* ---------- Etap 2: pełny pipeline ory w CpLs (chyba że etap 1 świetny) ---------- */
     if (best.rl < ATU_RL_SKIP_SECOND) {
-        atu_point_t cand = { 0, 0, 1, 0 };
-        rc = atu_full_pipe_ory(&ctx, 1, &cand);
+    	atu_point_t cand = { 0, 0, CONFIG_CPLS, 0 };
+    	        rc = atu_full_pipe_ory(&ctx, CONFIG_CPLS, &cand);
+
         if (rc == ATU_M_POWER) { result.status = ATU_POWER_TOO_HIGH; return result; }
         if (rc == ATU_M_ABORT) { result.status = ATU_ABORTED;        return result; }
         if (cand.rl > best.rl) best = cand;
@@ -413,15 +415,17 @@ atu_result_t atu_tune(const atu_band_params_t *p, const atu_hw_t *hw_in)
     /* ---------- Etap 3: fallback — pełny pipeline 2D w obu konfiguracjach ---------- */
     if (!done) {
         /* 2D LsCp */
-        atu_point_t cand = { 0, 0, 0, 0 };
-        rc = atu_full_pipe_2d(&ctx, 0, &cand);
+    	atu_point_t cand = { 0, 0, CONFIG_LSCP, 0 };
+    	        rc = atu_full_pipe_2d(&ctx, CONFIG_LSCP, &cand);
+
         if (rc == ATU_M_POWER) { result.status = ATU_POWER_TOO_HIGH; return result; }
         if (rc == ATU_M_ABORT) { result.status = ATU_ABORTED;        return result; }
         if (cand.rl > best.rl) best = cand;
 
         /* 2D CpLs */
-        cand.ls = 0; cand.cp = 0; cand.config = 1; cand.rl = 0;
-        rc = atu_full_pipe_2d(&ctx, 1, &cand);
+        cand.ls = 0; cand.cp = 0; cand.config = CONFIG_CPLS; cand.rl = 0;
+                rc = atu_full_pipe_2d(&ctx, CONFIG_CPLS, &cand);
+
         if (rc == ATU_M_POWER) { result.status = ATU_POWER_TOO_HIGH; return result; }
         if (rc == ATU_M_ABORT) { result.status = ATU_ABORTED;        return result; }
         if (cand.rl > best.rl) best = cand;
