@@ -39,9 +39,12 @@
  *    	  - wyświetlanie Cp i Ls oraz wskaźnika dla Bypass
  *    	  - obsługa diod LED czerwonej i zielonej
  *    	  - ustawiany config 0 (u mnie jest 1)
+ *   1.9 (2026-10-30)
+ *   	- implementacja pomiaru częstotliwości: podział pasm na biny (przedziały) i pamiętanie wyniku strojenia dla danego biny w trzech bankach
  */
 
 #define DEBUG
+#define CZAS_STROJENIA
 /* Próg akceptacji SWR przy automatycznym wyborze banku. Jeśli żaden
  * zapisany bank nie daje SWR <= tej wartości, uruchamiane jest pełne
  * strojenie. 1.5 = ~14 dB RL. */
@@ -58,6 +61,13 @@ static const uint16_t IND_NH[7] = { 50, 100, 220, 450, 1000, 2200, 4400 };
 #define ATU_TUNE_POWER_MAX_W  250.0f
 /* Czas wygaszenia podświetlenia LCD po ustaniu aktywności (ms). */
 #define LCD_BACKLIGHT_TIMEOUT_MS  10000UL
+/* Pomiar częstotliwości — FreqCounter + zewnętrzny dzielnik /8.
+ * Kalibracja z testów: f_comp=0, poprawka 0.999702 (kryształ Nano). */
+#define FREQ_GATE_MS       10
+#define FREQ_DIVIDER       8
+#define FREQ_CAL_FACTOR    0.999702f
+
+#define MODE_BUTTON_PIN   A3   // przełączanie trybu wyświetlania LCD
 
 #include "Arduino.h"
 #include "ATU_500.h"
@@ -76,6 +86,79 @@ Adafruit_MCP23X08 mcp_l;
 Bounce tune_b = Bounce();
 Bounce bypass_b = Bounce();
 bool   bypass_flag = false;   /* true = wszystkie przekaźniki OFF */
+Bounce mode_b = Bounce();	// przycisk zmiany wyświetlania
+
+/* Pomiar częstotliwości — nieblokujący, wywoływany co 22 ms */
+#include <FreqCounter.h>
+static uint32_t      current_freq_hz     = 0;    /* Hz, 0 = brak sygnału */
+static bool          freq_measure_active = false;
+static unsigned long freq_measure_start  = 0;
+static uint8_t display_mode = 0;   /* 0 = główny (L/C), 1 = częstotliwość */
+/* =========================================================================
+ *  Biny częstotliwościowe (per K6JCA).
+ *  Każde pasmo podzielone na przedziały (biny); każdy bin ma własny
+ *  wpis FIFO 3-bankowy w EEPROM.
+ *
+ *  start_hz — dolna granica pierwszego binu [Hz]
+ *  size_hz  — szerokość binu [Hz]
+ *  count    — liczba binów w tym paśmie
+ *  base     — indeks pierwszego binu w tablicy globalnej (0..TOTAL_BINS-1)
+ * ========================================================================= */
+
+typedef struct {
+    uint32_t start_hz;
+    uint32_t size_hz;
+    uint16_t count;
+    uint16_t base;
+} band_bins_t;
+
+static const band_bins_t BAND_BINS[] = {
+    {  1800000UL,   20000UL, 10,   0 },   /* 160m: 1.800–2.000 MHz */
+    {  3495000UL,   20000UL, 16,  10 },   /*  80m: 3.495–3.815 MHz */
+    {  5351500UL,   15000UL,  1,  26 },   /*  60m: 5.3515–5.3665 MHz */
+    {  6995000UL,   25000UL,  9,  27 },   /*  40m: 6.995–7.220 MHz */
+    { 10095000UL,   30000UL,  2,  36 },   /*  30m: 10.095–10.155 MHz */
+    { 13955000UL,   50000UL,  7,  38 },   /*  20m: 13.955–14.305 MHz */
+    { 18063000UL,   34000UL,  4,  45 },   /*  17m: 18.063–18.199 MHz */
+    { 20995000UL,   50000UL,  9,  49 },   /*  15m: 20.995–21.445 MHz */
+    { 24885000UL,   55000UL,  2,  58 },   /*  12m: 24.885–24.995 MHz */
+    { 27995000UL,   56000UL, 31,  60 },   /*  10m: 27.995–29.731 MHz */
+    { 49995000UL,  200000UL, 10,  91 },   /*   6m: 49.995–51.995 MHz */
+};
+#define BAND_BINS_N   (sizeof(BAND_BINS) / sizeof(BAND_BINS[0]))
+
+/* Fallback bin per Band Data (bez pomiaru freq / pomiar się nie udał).
+ *   BAND_160 (0) → 101
+ *   BAND_80  (1) → 102
+ *   ...
+ *   BAND_6  (10) → 111
+ */
+int band_to_bin(uint8_t band_code)
+{
+    if (band_code > 10) return -1;   /* > BAND_6 */
+    return TOTAL_FREQ_BINS + band_code;
+}
+
+//#define BAND_BINS_N   (sizeof(BAND_BINS) / sizeof(BAND_BINS[0]))
+
+/* Mapowanie częstotliwości [Hz] → globalny indeks binu.
+ * Zwraca -1, gdy częstotliwość poza wszystkimi pasmami. */
+int freq_to_bin(uint32_t freq_hz)
+{
+    if (freq_hz == 0) return -1;
+
+    for (uint8_t i = 0; i < BAND_BINS_N; i++) {
+        const band_bins_t *b = &BAND_BINS[i];
+        uint32_t band_end = b->start_hz + (uint32_t)b->size_hz * b->count;
+        if (freq_hz >= b->start_hz && freq_hz < band_end) {
+            uint32_t off = freq_hz - b->start_hz;
+            uint16_t bin_in_band = off / b->size_hz;
+            if (bin_in_band >= b->count) bin_in_band = b->count - 1;
+            return b->base + bin_in_band;
+        }
+    }
+    return -1;
+}
 
 /* ---------------------- Zmienne globalne ------------------------------- */
 
@@ -392,28 +475,31 @@ static bool measure_swr_for(uint8_t ls, uint8_t cp, uint8_t cfg, float *swr_out)
     return true;
 }
 
-/* Przejrzyj wszystkie banki dla danego pasma, zmierz SWR dla każdego,
+/* -> stare! Przejrzyj wszystkie banki dla danego pasma, zmierz SWR dla każdego,
  * wybierz najlepszy. Jeśli najlepszy <= ATU_BANK_ACCEPT_SWR — zastosuj
  * i zwróć true. W przeciwnym razie zwróć false (trzeba pełne strojenie). */
-static bool try_stored_banks(byte band, atu_point_t *best_out)
+
+static bool try_stored_banks(int bin, atu_point_t *best_out)
 {
-    float best_swr = 99.9f;
+    if (bin < 0 || bin >= TOTAL_BINS) return false;
+
+    float      best_swr = 99.9f;
     atu_point_t best_pt = { 0, 0, 0, 0 };
-    bool found = false;
+    bool       found    = false;
 
     for (uint8_t bank = 0; bank < 3; bank++) {
         atu_point_t p;
-        if (!eeprom_load_bank(band, bank, &p)) continue;
+        if (!eeprom_bin_read(bin, bank, &p)) continue;
 
         float swr_meas;
         if (!measure_swr_for(p.ls, p.cp, p.config, &swr_meas)) continue;
 
 #ifdef DEBUG
-        Serial.print("bank ");
-        Serial.print(bank);
-        Serial.print(": Ls="); Serial.print(p.ls);
-        Serial.print(" Cp="); Serial.print(p.cp);
-        Serial.print(" cfg="); Serial.print(p.config);
+        Serial.print("bin ");  Serial.print(bin);
+        Serial.print(" bank "); Serial.print(bank);
+        Serial.print(": Ls=");  Serial.print(p.ls);
+        Serial.print(" Cp=");   Serial.print(p.cp);
+        Serial.print(" cfg=");  Serial.print(p.config);
         Serial.print(" -> SWR="); Serial.println(swr_meas, 2);
 #endif
 
@@ -427,22 +513,16 @@ static bool try_stored_banks(byte band, atu_point_t *best_out)
     if (!found) return false;
 
 #ifdef DEBUG
-    Serial.print("Najlepszy bank: SWR=");
-    Serial.print(best_swr, 2);
-    Serial.println(best_swr <= ATU_BANK_ACCEPT_SWR ? " -> akceptuję" : " -> stroję dalej");
+    Serial.print("Najlepszy bin "); Serial.print(bin);
+    Serial.print(": SWR=");         Serial.print(best_swr, 2);
+    Serial.println(best_swr <= ATU_BANK_ACCEPT_SWR ? " -> akceptuje" : " -> stroje");
 #endif
 
     if (best_swr <= ATU_BANK_ACCEPT_SWR) {
-        /* Wymuś fizyczne przełączenie SW i przekaźników.
-         * Bez resetu SW=0xFF pin SW zostałby na wartości z ostatniego
-         * testu (bug: przekaźniki L/C zmienione, konfiguracja LsCp/CpLs nie). */
         SW = 0xFF;
         set_relays(best_pt.ls, best_pt.cp, best_pt.config);
-
         ind = best_pt.ls;
         cap = best_pt.cp;
-        /* SW ustawione przez set_sw() wewnątrz set_relays() */
-
         if (best_out) *best_out = best_pt;
         return true;
     }
@@ -460,8 +540,7 @@ void setup()
     lcd.backlight();
     lcd_backlight_last_activity_ms = millis();
 
-    eeprom_begin();
-#ifdef DEBUG
+#ifdef DEBUG or CZAS_STROJENIA
     Serial.begin(115200);
     Serial.println("setup poczatek");
 #endif
@@ -484,8 +563,12 @@ void setup()
 
     tune_b.attach(TUNE_BUTTON_PIN, INPUT_PULLUP);
     tune_b.interval(20);
+
     bypass_b.attach(BYPASS_BUTTON_PIN, INPUT_PULLUP);
     bypass_b.interval(20);
+
+    mode_b.attach(MODE_BUTTON_PIN, INPUT_PULLUP);
+    mode_b.interval(20);
 
     hw_init();
 
@@ -504,37 +587,80 @@ void setup()
     czas_250ms = millis();
 }
 
+/* Nieblokujący pomiar częstotliwości. Wywoływać cyklicznie (np. co 22 ms).
+ * Pierwsze wywołanie startuje bramkę, kolejne sprawdzają gotowość.
+ * Zwraca true, gdy w tej iteracji odczytano nowy wynik. */
+static bool freq_update(void)
+{
+    if (!freq_measure_active) {
+        FreqCounter::start(FREQ_GATE_MS);
+        freq_measure_active = true;
+        freq_measure_start  = millis();
+        return false;
+    }
+
+    if (FreqCounter::f_ready) {
+        uint32_t raw = FreqCounter::f_freq;
+        /* raw to liczba impulsów w bramce. Konwersja:
+         *   f_rf_hz = raw × divider × (1000/gate_ms) × kalibracja */
+        uint32_t f = (uint32_t)((float)raw
+                     * (float)FREQ_DIVIDER
+                     * (1000.0f / (float)FREQ_GATE_MS)
+                     * FREQ_CAL_FACTOR);
+        current_freq_hz = f;
+        freq_measure_active = false;
+
+        //Serial.print("FREQ: "); Serial.print(current_freq_hz);
+        //Serial.println(" Hz");
+
+        return true;
+    }
+
+    /* Safety timeout — gdyby bramka nie wystartowała (brak sygnału?) */
+    if ((millis() - freq_measure_start) > (FREQ_GATE_MS * 20UL)) {
+        FreqCounter::start(0);          /* abort */
+        freq_measure_active = false;
+        current_freq_hz = 0;
+    }
+    return false;
+}
+
+/* Znajdź pierwszy niepusty bin w obrębie pasma (indeks band_bins_t). */
+static int band_first_stored_bin(uint8_t band_table_idx)
+{
+    if (band_table_idx >= BAND_BINS_N) return -1;
+    const band_bins_t *b = &BAND_BINS[band_table_idx];
+    for (uint16_t k = 0; k < b->count; k++) {
+        atu_point_t p;
+        if (eeprom_bin_read(b->base + k, 0, &p)) return b->base + k;
+    }
+    return -1;
+}
 void loop()
 {
     /* --- Band Data --- */
-    {
-        byte new_band = readBandDataPort();
-        if (new_band != current_band) {
-            current_band = new_band;
-            atu_point_t stored;
-            if (eeprom_load(current_band, &stored)) {
-                if (!bypass_flag) {
-                    /* Nie ruszamy ind/cap w trakcie BYPASS — użytkownik
-                     * wróci z BYPASS i przywróci zapamiętany stan. */
-                    ind = stored.ls;
-                    cap = stored.cp;
-                    set_relays(stored.ls, stored.cp, stored.config);
-                }
-#ifdef DEBUG
-                Serial.print("Band="); Serial.print(current_band);
-                Serial.print(" -> Ls="); Serial.print(stored.ls);
-                Serial.print(" Cp=");   Serial.print(stored.cp);
-                Serial.print(" cfg=");  Serial.println(stored.config);
-#endif
-            }
-#ifdef DEBUG
-            else {
-                Serial.print("Band="); Serial.print(current_band);
-                Serial.println(" -> brak wpisu w EEPROM");
-            }
-#endif
-        }
-    }
+
+	byte new_band = readBandDataPort();
+	if (new_band != current_band)
+	{
+	    current_band = new_band;
+
+	    if (!bypass_flag) {
+	        int band_bin = band_to_bin(current_band);
+	        if (band_bin >= 0) {
+	            atu_point_t p;
+	            if (eeprom_bin_read(band_bin, 0, &p)) {
+	                ind = p.ls;
+	                cap = p.cp;
+	                set_relays(p.ls, p.cp, p.config);
+	#ifdef DEBUG
+	                Serial.print("Band Data: zaladowano fallback bin ");
+	                Serial.println(band_bin);
+	#endif
+	            }
+	        }
+	    }
+	}
 
     /* --- szybka pętla peak-power --- */
     pk_pwr_cnt  = PK_PWR_LOOPS;
@@ -561,6 +687,12 @@ void loop()
 	if (czas - czas_22ms > CZAS_22MS) {
 		t22ms_flag = true;
 		czas_22ms  = czas;
+
+		/* Pomiar częstotliwości — tylko poza strojeniem. */
+		if (!tune_flag)
+		{
+			freq_update();
+		}
 
         uint16_t f = readADC_Filtered(FWD_PIN);
         uint16_t r = readADC_Filtered(REF_PIN);
@@ -643,59 +775,64 @@ void loop()
 
     if (t22ms_flag)
     {
-        if (tune_flag) {
-            byte tune_band = current_band;
 
-            atu_point_t stored;
-            if (!force_tune_flag && try_stored_banks(tune_band, &stored)) {
+    	if (tune_flag) {
+    	    byte tune_band = current_band;
+    	    int  freq_bin  = freq_to_bin(current_freq_hz);
+    	    int  band_bin  = band_to_bin(current_band);
+    	    int  used_bin  = -1;
 
-#ifdef DEBUG
-                Serial.print("Zastosowano zapisany bank: Ls=");
-                Serial.print(stored.ls);
-                Serial.print(" Cp=");
-                Serial.print(stored.cp);
-                Serial.print(" cfg=");
-                Serial.println(stored.config);
-#endif
-                tune_flag = false;
-            } else {
-                /* Krok 2: pełne strojenie od zera. */
-                ind = 0;
-                cap = 0;
+    	    atu_point_t stored;
+    	    bool from_bank = false;
 
-                set_relays(0, 0, CONFIG_LSCP);   // było: set_relays(0, 0, 0);
+    	    /* 1) Preferuj bin częstotliwościowy (dokładny). */
+    	    if (!force_tune_flag && freq_bin >= 0
+    	        && try_stored_banks(freq_bin, &stored)) {
+    	        from_bank = true;
+    	        used_bin  = freq_bin;
+    	    }
+    	    /* 2) Fallback: bin per Band Data (zgrubny). */
+    	    else if (!force_tune_flag && band_bin >= 0
+    	             && try_stored_banks(band_bin, &stored)) {
+    	        from_bank = true;
+    	        used_bin  = band_bin;
+    	    }
 
-#ifdef DEBUG
-                Serial.println("TUNE: brak pasujacego banku -> atu_tune()");
-                unsigned long tune_start_ms = millis();
-#endif
-                atu_result_t tres = atu_tune(&atu_band_params, &hw);
-#ifdef DEBUG
-            unsigned long tune_elapsed_ms = millis() - tune_start_ms;
-            Serial.print("atu_tune status=");  Serial.print(tres.status);
-            Serial.print(" measurements=");    Serial.print(tres.measurements);
-            Serial.print(" best Ls=");         Serial.print(tres.best.ls);
-            Serial.print(" Cp=");              Serial.print(tres.best.cp);
-            Serial.print(" cfg=");             Serial.print(tres.best.config);
-            Serial.print(" rl=");              Serial.println(tres.best.rl);
-            Serial.print("Czas strojenia: ");
-            Serial.print(tune_elapsed_ms / 1000.0f, 2);
-            Serial.println(" s");
-#endif
+    	    if (from_bank) {
+    	#ifdef DEBUG
+    	        Serial.print("Zastosowano bank z binu "); Serial.print(used_bin);
+    	        Serial.print(": Ls=");  Serial.print(stored.ls);
+    	        Serial.print(" Cp=");   Serial.print(stored.cp);
+    	        Serial.print(" cfg=");  Serial.println(stored.config);
+    	#endif
+    	        tune_flag = false;
+    	    } else {
+    	        /* Pełne strojenie. */
+    	        ind = 0;
+    	        cap = 0;
+    	        set_relays(0, 0, CONFIG_LSCP);
 
-            if (tres.status == ATU_OK) {
-                ind = tres.best.ls;
-                cap = tres.best.cp;
-                eeprom_save(tune_band, &tres.best);
-            }
-            tune_flag = false;
-        }
-            force_tune_flag = false;
-        } else if (!bypass_flag) {
-            /* W trybie BYPASS nie odtwarzamy stanu — przekaźniki
-             * są świadomie wyłączone. */
-            update_rel();
-        }
+    	        atu_result_t tres = atu_tune(&atu_band_params, &hw);
+
+    	        if (tres.status == ATU_OK) {
+    	            ind = tres.best.ls;
+    	            cap = tres.best.cp;
+
+    	            /* Zapis: preferuj bin freq; fallback → bin per band. */
+    	            int save_bin = (freq_bin >= 0) ? freq_bin : band_bin;
+    	            if (save_bin >= 0) {
+    	#ifdef DEBUG
+    	                Serial.print("Zapis do binu "); Serial.println(save_bin);
+    	#endif
+    	                eeprom_save_bin(save_bin, &tres.best);
+    	            }
+    	        }
+    	        tune_flag = false;
+    	    }
+    	    force_tune_flag = false;
+    	} else if (!bypass_flag) {
+    	    update_rel();
+    	}
 
         /* --- BYPASS: przełączanie stanu (tylko poza strojeniem) --- */
         bypass_b.update();
@@ -723,12 +860,14 @@ void loop()
                     SW  = 0xFF;
                     set_relays(ind, cap, bypass_saved_sw);
                 } else {
-                    atu_point_t p;
-                    if (eeprom_load(current_band, &p)) {
-                        ind = p.ls;
-                        cap = p.cp;
-                        SW  = 0xFF;
-                        set_relays(ind, cap, p.config);
+                	int band_bin = band_to_bin(current_band);
+                	                    atu_point_t p;
+                	                    if (band_bin >= 0 && eeprom_bin_read(band_bin, 0, &p)) {
+                	                        ind = p.ls;
+                	                        cap = p.cp;
+                	                        SW  = 0xFF;
+                	                        set_relays(ind, cap, p.config);
+
 #ifdef DEBUG
                         Serial.println("BYPASS off po zmianie pasma: zaladowano bank 0");
 #endif
@@ -739,6 +878,16 @@ void loop()
                     }
                 }
             }
+        }
+
+        /* --- Przełączanie trybu wyświetlania (tylko poza strojeniem) --- */
+        mode_b.update();
+        if (mode_b.fell() && !tune_flag) {
+            display_mode = (display_mode == 0) ? 1 : 0;
+#ifdef DEBUG
+            Serial.print("Display mode: ");
+            Serial.println(display_mode);
+#endif
         }
 
         /* --- TUNE: start tylko gdy nie stroimy i nie jesteśmy w BYPASS --- */
@@ -917,6 +1066,42 @@ static void update_leds(float swr_val, bool has_rf)
     }
 }
 
+/* Wypisz częstotliwość jako MHz z 3 miejscami po przecinku — 6 znaków,
+ * dopasowane do kolumn 10..15 LCD.
+ *   " 3.710"  (1 cyfra MHz)
+ *   "14.010"  (2 cyfry MHz)
+ *   "  --- "  (brak pomiaru)
+ */
+static void print_freq_mhz(uint32_t hz) {
+	char buf[7];
+
+	if (hz == 0) {
+		lcd.print("  --- ");
+		return;
+	}
+
+	uint32_t khz = (hz + 500) / 1000; /* zaokrąglenie do kHz */
+	uint32_t whole = khz / 1000;
+	uint32_t frac = khz % 1000;
+
+	if (whole >= 10) {
+		/* 2 cyfry MHz: "14.xxx" */
+		buf[0] = '0' + (whole / 10) % 10;
+		buf[1] = '0' + whole % 10;
+	} else {
+		/* 1 cyfra MHz: " 3.xxx" */
+		buf[0] = ' ';
+		buf[1] = '0' + whole;
+	}
+	buf[2] = '.';
+	buf[3] = '0' + (frac / 100) % 10;
+	buf[4] = '0' + (frac / 10) % 10;
+	buf[5] = '0' + frac % 10;
+	buf[6] = '\0';
+
+	lcd.print(buf); /* 6 znaków — mieści się w kolumnach 10..15 */
+}
+
 void show_pwr(void)
 {
     float v_fwd  = adc_to_v_rf(adc_fwd);
@@ -952,16 +1137,24 @@ void show_pwr(void)
         }
         lcd.print('W');
     }
+
     lcd.print(bypass_flag ? "_" : " ");   /* wskaźnik BYPASS */
     lcd.print(' ');
 
-    if (SW == CONFIG_LSCP) {
+    /* --- Wartość po prawej stronie zależna od trybu wyświetlania --- */
+    if (display_mode == 0) {
+        /* Tryb główny: L/C (zgodnie z konfiguracją LsCp/CpLs) */
+        if (SW == CONFIG_LSCP) {
             print_ls_uh(ls_nh);
         } else {
             print_cp_pf(cp_pf);
         }
+    } else {
+        /* Tryb freq: częstotliwość w MHz */
+        print_freq_mhz(current_freq_hz);
+    }
 
-    /* --- Dolna linia: SWR=X.XX  VALUE --- */
+    /* --- Dolna linia: SWR --- */
     lcd.setCursor(0, 1);
     lcd.print("SWR=");
     if (swr_val >= 10.0f) {
@@ -979,12 +1172,33 @@ void show_pwr(void)
     }
     lcd.print("  ");
 
-    if (SW == CONFIG_LSCP) {
+    /* --- Prawa strona dolnej linii zależna od trybu --- */
+    if (display_mode == 0) {
+        if (SW == CONFIG_LSCP) {
             print_cp_pf(cp_pf);
         } else {
             print_ls_uh(ls_nh);
         }
-
+    }
+    else
+    {
+		/* Tryb freq: numer binu, wyrównany do prawej (kolumny 10..15).
+		 * Format: "   #NN" / "  #NNN" (maks. 4 znaki w kol. 12..15,
+		 * ale rozszerzam do 6 z lewej strony spacjami). */
+		int bin = freq_to_bin(current_freq_hz);
+		if (bin < 0) {
+			lcd.print("      "); /* brak pomiaru — puste */
+		} else if (bin < 10) {
+			lcd.print("   #");
+			lcd.print(bin);
+		} else if (bin < 100) {
+			lcd.print("  #");
+			lcd.print(bin);
+		} else {
+			lcd.print(" #");
+			lcd.print(bin);
+		}
+	}
 }
 
 /* =========================================================================

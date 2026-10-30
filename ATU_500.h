@@ -31,7 +31,6 @@
 #define BAND3_PIN         4
 #define GREEN_LED_PIN     9    // zielona LED: SWR < 1.5
 #define RED_LED_PIN      10    // czerwona LED: SWR > 3.0
-//#define CONFIG_0			1	// konfiguracja LsCp ("The algorithm starts in the LsCp")
 
 /* ---------------------- Stałe czasowe ---------------------------------- */
 
@@ -49,7 +48,7 @@ void  show_pwr(void);
 byte  readBandDataPort(void);
 void  led_wr_str(uint8_t row, uint8_t col, char *lan, uint8_t len);
 void set_relays_bypass(void);
-//static void update_leds(float swr, bool has_rf);
+//static void update_leds(float swr, bool has_rf); -> static wywołuje błąd kompilacji
 void update_leds(float swr, bool has_rf);
 
 /* Inicjalizacja mostka sprzętowego dla atu_tune() */

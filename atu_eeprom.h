@@ -10,17 +10,31 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include "atu_tune.h"   /* atu_point_t */
+/* Layout EEPROM w formacie bin-based (3 banki per bin).
+ * Każdy wpis: 3 bajty. Adres (bin, bank) = bin*9 + bank*3.
+ *
+ *   biny freq     : 0..98  (99 sztuk — patrz tabela BAND_BINS w .ino)
+ *   biny Band Data: 99..109 (11 sztuk, per BAND_160..BAND_6)
+ *   razem         : 110 × 9 = 990 B
+ */
+#define TOTAL_FREQ_BINS   101
+#define TOTAL_BAND_BINS   11
+#define TOTAL_BINS       (TOTAL_FREQ_BINS + TOTAL_BAND_BINS)   /* 112 */
 
-/* Inicjalizacja — nic do zrobienia na razie, ale na przyszłość. */
-void  eeprom_begin(void);
+/* ---------- API bin-based (FIFO 3-bankowe per bin) ---------- */
 
-/* Odczyt najnowszego ustawienia (bank 0) dla danego pasma. */
-bool  eeprom_load(uint8_t band, atu_point_t *pt);
+/* Odczyt wpisu z konkretnego banku (0..2) w danym binie.
+ * Zwraca true, gdy wpis istnieje (config_byte = 0x80 lub 0x81). */
+bool eeprom_bin_read(uint8_t bin, uint8_t bank, atu_point_t *pt);
 
-/* Zapis ustawienia w trybie FIFO 3-bankowym. */
-void  eeprom_save(uint8_t band, const atu_point_t *pt);
-/* Odczyt ustawienia z konkretnego banku (0..2). */
-bool  eeprom_load_bank(uint8_t band, uint8_t bank, atu_point_t *pt);
+/* Zapis wpisu do konkretnego banku (bez FIFO) — używane wewnętrznie. */
+void eeprom_bin_write(uint8_t bin, uint8_t bank, const atu_point_t *pt);
+
+/* Unieważnienie wpisu w danym banku (zapis 0xFF do config_byte). */
+void eeprom_bin_invalidate(uint8_t bin, uint8_t bank);
+
+/* Zapis FIFO: bank1 → bank2, bank0 → bank1, nowy → bank0. */
+void eeprom_save_bin(uint8_t bin, const atu_point_t *pt);
 
 #ifdef DEBUG
 void  eeprom_dump_band(uint8_t band);
