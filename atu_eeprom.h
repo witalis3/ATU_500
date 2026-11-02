@@ -21,6 +21,14 @@
 #define TOTAL_BAND_BINS   11
 #define TOTAL_BINS       (TOTAL_FREQ_BINS + TOTAL_BAND_BINS)   /* 112 */
 
+/* Ostatnio użyty freq bin per pasmo (1 bajt na pasmo BAND_160..BAND_6).
+ * Adres: 1008 + band_idx. Wartość 0xFF = brak. */
+#define ATU_LAST_BIN_BASE   1008
+#define ATU_LAST_BIN_COUNT  11
+
+int  eeprom_get_last_bin(uint8_t band_idx);
+void eeprom_set_last_bin(uint8_t band_idx, int bin);
+
 /* ---------- API bin-based (FIFO 3-bankowe per bin) ---------- */
 
 /* Odczyt wpisu z konkretnego banku (0..2) w danym binie.

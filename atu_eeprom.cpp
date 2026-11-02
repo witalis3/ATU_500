@@ -71,6 +71,22 @@ void eeprom_save_bin(uint8_t bin, const atu_point_t *pt)
     eeprom_bin_write(bin, 0, pt);
 }
 
+int eeprom_get_last_bin(uint8_t band_idx)
+{
+    if (band_idx >= ATU_LAST_BIN_COUNT) return -1;
+    uint8_t v = EEPROM.read(ATU_LAST_BIN_BASE + band_idx);
+    if (v >= TOTAL_BINS) return -1;   /* 0xFF lub niepoprawne */
+    return (int)v;
+}
+
+void eeprom_set_last_bin(uint8_t band_idx, int bin)
+{
+    if (band_idx >= ATU_LAST_BIN_COUNT) return;
+    if (bin < 0 || bin >= TOTAL_BINS) return;
+    /* EEPROM.update pisze tylko, gdy wartość się zmienia —
+     * chroni przed zużyciem przy częstych zmianach pasma. */
+    EEPROM.update(ATU_LAST_BIN_BASE + band_idx, (uint8_t)bin);
+}
 
 #ifdef DEBUG
 void eeprom_dump_band(uint8_t band)

@@ -139,7 +139,23 @@ int band_to_bin(uint8_t band_code)
     return TOTAL_FREQ_BINS + band_code;
 }
 
-//#define BAND_BINS_N   (sizeof(BAND_BINS) / sizeof(BAND_BINS[0]))
+/* Znajdź pierwszy freq bin w obrębie pasma (indeks w BAND_BINS[])
+ * który ma zapisany bank 0.
+ * Zwraca indeks globalny binu (0..TOTAL_FREQ_BINS-1) lub -1. */
+static int band_first_stored_freq_bin(uint8_t band_idx)
+{
+    if (band_idx >= BAND_BINS_N) return -1;
+
+    const band_bins_t *b = &BAND_BINS[band_idx];
+    for (uint16_t k = 0; k < b->count; k++) {
+        uint16_t bin_global = b->base + k;
+        atu_point_t p;
+        if (eeprom_bin_read((uint8_t)bin_global, 0, &p)) {
+            return bin_global;
+        }
+    }
+    return -1;
+}
 
 /* Mapowanie częstotliwości [Hz] → globalny indeks binu.
  * Zwraca -1, gdy częstotliwość poza wszystkimi pasmami. */
@@ -403,10 +419,8 @@ void delay_ms(uint16_t ms)
 
 bool power_ok(void)
 {
-    /* Blokująca weryfikacja mocy. Czeka, aż moc znajdzie się
-     * w [ATU_TUNE_POWER_MIN_W, ATU_TUNE_POWER_MAX_W).
-     * Wyświetla komunikat na LCD; próbkuje w pętli.
-     * Zwraca true, gdy moc OK. false tylko gdy TUNE przerwie. */
+    static bool warning_shown = false;
+
     while (1) {
         if (abort_requested()) return false;
 
@@ -425,14 +439,44 @@ bool power_ok(void)
                        : (p < ATU_TUNE_POWER_MIN_W ? "LOW" : "HIGH"));
 #endif
 
-        if (p >= ATU_TUNE_POWER_MIN_W && p < ATU_TUNE_POWER_MAX_W) {
-            return true;
-        }
+		if (p >= ATU_TUNE_POWER_MIN_W && p < ATU_TUNE_POWER_MAX_W) {
+			if (warning_shown) {
+				warning_shown = false;
 
-        /* Komunikat + aktualna moc na LCD. */
+				/* Wyświetl bieżącą moc i bieżący SWR (z aktualnych adc). */
+				lcd.setCursor(0, 0);
+				lcd.print("PWR=");
+				if (p >= 100.0f)
+					lcd.print((int) p);
+				else if (p >= 10.0f)
+					lcd.print(p, 1);
+				else
+					lcd.print(p, 2);
+				lcd.print("W   ");
+
+				float swr_local = 99.9f;
+				if (adc_fwd >= 50) {
+					float rl_local;
+					read_rl(adc_fwd, adc_rev, &rl_local, &swr_local);
+				}
+				lcd.setCursor(0, 1);
+				lcd.print("SWR=");
+				if (swr_local >= 10.0f)
+					lcd.print(swr_local, 1);
+				else
+					lcd.print(swr_local, 2);
+				lcd.print("    ");
+			}
+			return true;
+		}
+
+        /* Moc poza zakresem — komunikat + bieżąca moc. */
         lcd.setCursor(0, 0);
-        lcd.print(p < ATU_TUNE_POWER_MIN_W ? "Zwieksz moc     "
-                                            : "Zmniejsz moc    ");
+        if (p < ATU_TUNE_POWER_MIN_W)
+            lcd.print("Zwieksz moc     ");
+        else
+            lcd.print("Zmniejsz moc    ");
+
         lcd.setCursor(0, 1);
         lcd.print("P=");
         if (p < 10.0f)       lcd.print(p, 2);
@@ -440,8 +484,10 @@ bool power_ok(void)
         else                 lcd.print((int)p);
         lcd.print("W   ");
 
+        warning_shown = true;
+
         delay(50);
-        sample_fwd_ref(NULL, NULL);   /* odśwież adc_fwd/adc_rev */
+        sample_fwd_ref(NULL, NULL);
     }
 }
 
@@ -640,26 +686,55 @@ void loop()
 {
     /* --- Band Data --- */
 
-	byte new_band = readBandDataPort();
-	if (new_band != current_band)
-	{
-	    current_band = new_band;
+    {
+		byte new_band = readBandDataPort();
+		if (new_band != current_band) {
+			current_band = new_band;
 
-	    if (!bypass_flag) {
-	        int band_bin = band_to_bin(current_band);
-	        if (band_bin >= 0) {
-	            atu_point_t p;
-	            if (eeprom_bin_read(band_bin, 0, &p)) {
-	                ind = p.ls;
-	                cap = p.cp;
-	                set_relays(p.ls, p.cp, p.config);
-	#ifdef DEBUG
-	                Serial.print("Band Data: zaladowano fallback bin ");
-	                Serial.println(band_bin);
-	#endif
-	            }
-	        }
-	    }
+			if (!bypass_flag) {
+				/* Priorytet: ostatnio używany bin w tym paśmie.
+				 * Fallback: pierwszy zapisany. */
+				int bin = eeprom_get_last_bin(current_band);
+				if (bin < 0) {
+					bin = band_first_stored_freq_bin(current_band);
+#ifdef DEBUG
+					if (bin >= 0) {
+						Serial.print(
+								"Band Data: brak last_bin, fallback -> bin ");
+						Serial.println(bin);
+					}
+#endif
+				}
+
+				if (bin >= 0) {
+					atu_point_t p;
+					if (eeprom_bin_read((uint8_t) bin, 0, &p)) {
+						ind = p.ls;
+						cap = p.cp;
+						set_relays(p.ls, p.cp, p.config);
+#ifdef DEBUG
+						Serial.print("Band Data: pasmo ");
+						Serial.print(current_band);
+						Serial.print(" -> pierwszy zapisany bin ");
+						Serial.print(bin);
+						Serial.print(" (Ls=");
+						Serial.print(p.ls);
+						Serial.print(" Cp=");
+						Serial.print(p.cp);
+						Serial.print(" cfg=");
+						Serial.print(p.config);
+						Serial.println(")");
+#endif
+					}
+				} else {
+#ifdef DEBUG
+					Serial.print("Band Data: pasmo ");
+					Serial.print(current_band);
+					Serial.println(" -> brak zapisanych binow");
+#endif
+				}
+			}
+		}
 	}
 
     /* --- szybka pętla peak-power --- */
@@ -791,12 +866,8 @@ void loop()
     	        from_bank = true;
     	        used_bin  = freq_bin;
     	    }
-    	    /* 2) Fallback: bin per Band Data (zgrubny). */
-    	    else if (!force_tune_flag && band_bin >= 0
-    	             && try_stored_banks(band_bin, &stored)) {
-    	        from_bank = true;
-    	        used_bin  = band_bin;
-    	    }
+
+    	    /* (Brak fallbacku — biny Band Data nie są używane.) */
 
     	    if (from_bank) {
     	#ifdef DEBUG
@@ -825,6 +896,16 @@ void loop()
     	                Serial.print("Zapis do binu "); Serial.println(save_bin);
     	#endif
     	                eeprom_save_bin(save_bin, &tres.best);
+    	                if (save_bin >= 0) {
+    	                    eeprom_save_bin(save_bin, &tres.best);
+    	                    eeprom_set_last_bin(tune_band, save_bin);
+    	#ifdef DEBUG
+    	                    Serial.print("last_bin[");
+    	                    Serial.print(tune_band);
+    	                    Serial.print("] = ");
+    	                    Serial.println(save_bin);
+    	#endif
+    	                }
     	            }
     	        }
     	        tune_flag = false;
