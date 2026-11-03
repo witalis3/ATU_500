@@ -39,8 +39,9 @@
  *    	  - wyświetlanie Cp i Ls oraz wskaźnika dla Bypass
  *    	  - obsługa diod LED czerwonej i zielonej
  *    	  - ustawiany config 0 (u mnie jest 1)
- *   1.9 (2026-10-30)
- *   	- implementacja pomiaru częstotliwości: podział pasm na biny (przedziały) i pamiętanie wyniku strojenia dla danego biny w trzech bankach
+ *   1.9 (2026-11-03)
+ *   	- implementacja pomiaru częstotliwości: podział pasm na biny (przedziały) i pamiętanie wyniku strojenia dla danego binu w trzech bankach
+ *   	- automatyczne wczytywanie ustawień z binu dla zmierzonej częstotliwości
  */
 
 #define DEBUG
@@ -94,6 +95,12 @@ static uint32_t      current_freq_hz     = 0;    /* Hz, 0 = brak sygnału */
 static bool          freq_measure_active = false;
 static unsigned long freq_measure_start  = 0;
 static uint8_t display_mode = 0;   /* 0 = główny (L/C), 1 = częstotliwość */
+/* Nowa logika automatycznego ładowania binu przy nadawaniu. */
+static bool tx_active          = false;   /* czy nadawanie trwa */
+static bool freq_fresh = false;   /* czy freq zmierzona od początku TX */
+static bool auto_load_done     = false;   /* czy próbowaliśmy auto-load w tej sesji TX */
+static bool need_tune_warning  = false;   /* czy pokazać "Strojenie!" na LCD */
+
 /* =========================================================================
  *  Biny częstotliwościowe (per K6JCA).
  *  Każde pasmo podzielone na przedziały (biny); każdy bin ma własny
@@ -606,6 +613,9 @@ void setup()
     pinMode(BAND1_PIN, INPUT_PULLUP);
     pinMode(BAND2_PIN, INPUT_PULLUP);
     pinMode(BAND3_PIN, INPUT_PULLUP);
+    /* TUNE_REQUEST do PA — aktywny wysoki; na start wyłączony. */
+    pinMode(TUNE_REQUEST_PIN, OUTPUT);
+    digitalWrite(TUNE_REQUEST_PIN, LOW);
 
     tune_b.attach(TUNE_BUTTON_PIN, INPUT_PULLUP);
     tune_b.interval(20);
@@ -759,89 +769,73 @@ void loop()
 
     long czas = millis();
 
-	if (czas - czas_22ms > CZAS_22MS) {
-		t22ms_flag = true;
-		czas_22ms  = czas;
-
-		/* Pomiar częstotliwości — tylko poza strojeniem. */
-		if (!tune_flag)
-		{
-			freq_update();
-		}
+    if (czas - czas_22ms > CZAS_22MS) {
+        t22ms_flag = true;
+        czas_22ms  = czas;
 
         uint16_t f = readADC_Filtered(FWD_PIN);
         uint16_t r = readADC_Filtered(REF_PIN);
         adc_fwd = f;
         adc_rev = r;
         int16_t rl_rc = read_rl(f, r, &rl_db, &swr);
-
-        /* Diody statusu SWR — reagują razem z LCD.
-         * rl_rc == 0  → pomiar prawidłowy
-         * swr < 99    → sygnał powyżej progu czułości */
         bool has_rf = (rl_rc == 0) && (swr < 99.0f);
         update_leds(swr, has_rf);
 
-#ifdef LED_DEBUG
-        static unsigned long last_led_dbg = 0;
-        if (millis() - last_led_dbg > 500) {
-            last_led_dbg = millis();
-            Serial.print("LED: rl_rc=");
-            Serial.print(rl_rc);
-            Serial.print(" swr=");
-            Serial.print(swr, 2);
-            Serial.print(" has_rf=");
-            Serial.print(has_rf ? 1 : 0);
-            Serial.print(" G=");
-            Serial.print(digitalRead(GREEN_LED_PIN));
-            Serial.print(" R=");
-            Serial.println(digitalRead(RED_LED_PIN));
+        /* Pomiar częstotliwości — poza strojeniem. */
+        if (!tune_flag) {
+            if (freq_update()) freq_fresh = true;
         }
-#endif
 
+        /* --- Detekcja start/stop nadawania (niski próg) --- */
+        float p_now = measure_power_w();
+        bool  tx_now = (p_now >= TX_DETECT_MIN_W);
+
+        if (tx_now && !tx_active) {
+            /* Start nadawania — wymuś świeży pomiar freq przed auto-load. */
+            auto_load_done    = false;
+            freq_fresh        = false;
+            need_tune_warning = false;
 #ifdef DEBUG
-{
-	static unsigned long last_rl = 0;
-	if (millis() - last_rl > 500) {
-		last_rl = millis();
-		Serial.print("RL: fwd=");
-		Serial.print(adc_fwd);
-		Serial.print(" rev=");
-		Serial.print(adc_rev);
-		Serial.print(" rl_db=");
-		Serial.print(rl_db, 1);
-		Serial.print(" swr=");
-		Serial.println(swr, 2);
-	}
-}
+            Serial.println("TX start");
+#endif
+        }
+        if (!tx_now && tx_active) {
+            auto_load_done    = false;
+            freq_fresh        = false;
+            need_tune_warning = false;
+#ifdef DEBUG
+            Serial.println("TX stop");
+#endif
+        }
+        tx_active = tx_now;
+
+        /* --- Auto-load binu — tylko po świeżym pomiarze freq --- */
+        if (tx_active && !auto_load_done && freq_fresh
+            && !tune_flag && !bypass_flag && current_freq_hz > 0) {
+
+            int bin = freq_to_bin(current_freq_hz);
+#ifdef DEBUG
+            Serial.print("Auto-load: freq="); Serial.print(current_freq_hz);
+            Serial.print(" bin=");           Serial.println(bin);
 #endif
 
-		/* --- Sterowanie podświetleniem LCD ---
-		 * Włączone gdy:
-		 *   - trwa strojenie (tune_flag), albo
-		 *   - jest nadawanie (moc >= progu MIN), albo
-		 *   - nie minęło LCD_BACKLIGHT_TIMEOUT_MS od ostatniej aktywności. */
-		{
-			float v_fwd  = adc_to_v_rf(adc_fwd);
-			float v_line = v_fwd * K_DIVIDER * K_MULT;
-			float p_w    = (v_line * v_line) / 100.0f;
+            if (bin >= 0 && auto_load_bin(bin)) {
+                /* OK — albo załadowano, albo już było ustawione. */
+            } else {
+                need_tune_warning = true;
+#ifdef DEBUG
+                Serial.println("Auto-load: bin pusty/poza binami -> strojenie wymagane");
+#endif
+            }
+            auto_load_done = true;
+        }
 
-			bool activity = tune_flag || (p_w >= ATU_TUNE_POWER_MIN_W);
-			if (activity) {
-				lcd_backlight_last_activity_ms = millis();
-			}
+        /* --- TUNE_REQUEST a BYPASS: nigdy nie aktywny w BYPASS --- */
+        if (bypass_flag) {
+            tune_request(false);
+        }
 
-			bool want_on = activity
-				|| ((millis() - lcd_backlight_last_activity_ms)
-					< LCD_BACKLIGHT_TIMEOUT_MS);
-
-			if (want_on != lcd_backlight_on) {
-				lcd_backlight_on = want_on;
-				if (want_on) lcd.backlight();
-				else         lcd.noBacklight();
-			}
-		}
-	}
-
+    }
 
     if (czas - czas_250ms > CZAS_250MS) {
         t250ms_flag = true;
@@ -851,71 +845,76 @@ void loop()
     if (t22ms_flag)
     {
 
-    	if (tune_flag) {
-    	    byte tune_band = current_band;
-    	    int  freq_bin  = freq_to_bin(current_freq_hz);
-    	    int  band_bin  = band_to_bin(current_band);
-    	    int  used_bin  = -1;
+        if (tune_flag) {
+            byte tune_band = current_band;
+            int  freq_bin  = freq_to_bin(current_freq_hz);
+            int  band_bin  = band_to_bin(current_band);
+            int  used_bin  = -1;
 
-    	    atu_point_t stored;
-    	    bool from_bank = false;
+            atu_point_t stored;
+            bool from_bank = false;
 
-    	    /* 1) Preferuj bin częstotliwościowy (dokładny). */
-    	    if (!force_tune_flag && freq_bin >= 0
-    	        && try_stored_banks(freq_bin, &stored)) {
-    	        from_bank = true;
-    	        used_bin  = freq_bin;
-    	    }
+            /* TUNE_REQUEST aktywny przez cały czas strojenia — chroni
+             * przekaźniki i obniża moc widzianą przez PA. */
+            tune_request(true);
 
-    	    /* (Brak fallbacku — biny Band Data nie są używane.) */
+            /* 1) Preferuj bin częstotliwościowy. */
+            if (!force_tune_flag && freq_bin >= 0
+                && try_stored_banks(freq_bin, &stored)) {
+                from_bank = true;
+                used_bin  = freq_bin;
+            }
+            /* 2) Fallback: bin per Band Data. */
+            else if (!force_tune_flag && band_bin >= 0
+                     && try_stored_banks(band_bin, &stored)) {
+                from_bank = true;
+                used_bin  = band_bin;
+            }
 
-    	    if (from_bank) {
-    	#ifdef DEBUG
-    	        Serial.print("Zastosowano bank z binu "); Serial.print(used_bin);
-    	        Serial.print(": Ls=");  Serial.print(stored.ls);
-    	        Serial.print(" Cp=");   Serial.print(stored.cp);
-    	        Serial.print(" cfg=");  Serial.println(stored.config);
-    	#endif
-    	        tune_flag = false;
-    	    } else {
-    	        /* Pełne strojenie. */
-    	        ind = 0;
-    	        cap = 0;
-    	        set_relays(0, 0, CONFIG_LSCP);
+            if (from_bank) {
+#ifdef DEBUG
+                Serial.print("Zastosowano bank z binu ");
+                Serial.print(used_bin);
+                Serial.print(": Ls=");  Serial.print(stored.ls);
+                Serial.print(" Cp=");   Serial.print(stored.cp);
+                Serial.print(" cfg=");  Serial.println(stored.config);
+#endif
+                tune_flag = false;
+            } else {
+                /* Pełne strojenie. */
+                ind = 0;
+                cap = 0;
+                set_relays(0, 0, CONFIG_LSCP);
 
-    	        atu_result_t tres = atu_tune(&atu_band_params, &hw);
+                atu_result_t tres = atu_tune(&atu_band_params, &hw);
 
-    	        if (tres.status == ATU_OK) {
-    	            ind = tres.best.ls;
-    	            cap = tres.best.cp;
+                if (tres.status == ATU_OK) {
+                    ind = tres.best.ls;
+                    cap = tres.best.cp;
 
-    	            /* Zapis: preferuj bin freq; fallback → bin per band. */
-    	            int save_bin = (freq_bin >= 0) ? freq_bin : band_bin;
-    	            if (save_bin >= 0) {
-    	#ifdef DEBUG
-    	                Serial.print("Zapis do binu "); Serial.println(save_bin);
-    	#endif
-    	                eeprom_save_bin(save_bin, &tres.best);
-    	                if (save_bin >= 0) {
-    	                    eeprom_save_bin(save_bin, &tres.best);
-    	                    eeprom_set_last_bin(tune_band, save_bin);
-    	#ifdef DEBUG
-    	                    Serial.print("last_bin[");
-    	                    Serial.print(tune_band);
-    	                    Serial.print("] = ");
-    	                    Serial.println(save_bin);
-    	#endif
-    	                }
-    	            }
-    	        }
-    	        tune_flag = false;
-    	    }
-    	    force_tune_flag = false;
-    	} else if (!bypass_flag) {
-    	    update_rel();
-    	}
+                    int save_bin = (freq_bin >= 0) ? freq_bin : band_bin;
+                    if (save_bin >= 0) {
+                        eeprom_save_bin(save_bin, &tres.best);
+                        eeprom_set_last_bin(tune_band, save_bin);
+#ifdef DEBUG
+                        Serial.print("Zapis do binu "); Serial.println(save_bin);
+#endif
+                    }
+                }
+                tune_flag = false;
 
-        /* --- BYPASS: przełączanie stanu (tylko poza strojeniem) --- */
+                /* Po strojeniu — bank jest już zapisany, nie ostrzegaj. */
+                auto_load_done    = true;
+                need_tune_warning = false;
+            }
+
+            tune_request(false);
+            force_tune_flag = false;
+        } else if (!bypass_flag) {
+            update_rel();
+        }
+
+    	/* --- BYPASS: przełączanie stanu (tylko poza strojeniem) --- */
         bypass_b.update();
         if (bypass_b.fell() && !tune_flag) {
             bypass_flag = !bypass_flag;
@@ -1124,6 +1123,57 @@ static void print_ls_uh(uint16_t nh)
     lcd.print(buf);
 }
 
+/* Sterowanie TUNE_REQUEST (tłumik 6 dB w PA). */
+static inline void tune_request(bool active)
+{
+    digitalWrite(TUNE_REQUEST_PIN, active ? HIGH : LOW);
+}
+
+/* Zmierz moc wyjściową z aktualnych adc_fwd. */
+static float measure_power_w(void)
+{
+    float v_fwd  = adc_to_v_rf(adc_fwd);
+    float v_line = v_fwd * K_DIVIDER * K_MULT;
+    return (v_line * v_line) / 100.0f;
+}
+
+/* Załaduj ustawienia z banku 0 danego binu.
+ * Jeśli różnią się od aktualnych — przełącz z TUNE_REQUEST (tłumik).
+ * Jeśli takie same — nic nie rób.
+ * Zwraca true, gdy bank 0 istnieje (załadowano lub już było OK),
+ *        false, gdy bin pusty. */
+static bool auto_load_bin(int bin)
+{
+    if (bin < 0) return false;
+    atu_point_t p;
+    if (!eeprom_bin_read((uint8_t)bin, 0, &p)) return false;
+
+    /* Sprawdź, czy już ustawione — żeby przekaźniki nie klikały. */
+    if (p.ls == ind && p.cp == cap && p.config == SW) {
+#ifdef DEBUG
+        Serial.println("auto_load_bin: juz ustawione, pomijam");
+#endif
+        return true;
+    }
+
+    /* Różni się — przełącz z TUNE_REQUEST. */
+#ifdef DEBUG
+    Serial.print("auto_load_bin: bin="); Serial.print(bin);
+    Serial.print(" -> Ls=");   Serial.print(p.ls);
+    Serial.print(" Cp=");      Serial.print(p.cp);
+    Serial.print(" cfg=");     Serial.println(p.config);
+#endif
+    tune_request(true);
+    set_relays(p.ls, p.cp, p.config);
+    delay(30);                         /* czas ustalenia przekaźników */
+    tune_request(false);
+
+    ind = p.ls;
+    cap = p.cp;
+    /* SW aktualizowane przez set_relays → set_sw */
+    return true;
+}
+
 /* Aktualizacja diod statusu SWR.
  *   swr_val   — aktualny SWR (99.9 gdy brak sygnału)
  *   has_rf    — czy jest wystarczający sygnał do wiarygodnego pomiaru
@@ -1185,57 +1235,35 @@ static void print_freq_mhz(uint32_t hz) {
 
 void show_pwr(void)
 {
-    float v_fwd  = adc_to_v_rf(adc_fwd);
-    float v_line = v_fwd * K_DIVIDER * K_MULT;
-    float p_w    = (v_line * v_line) / 100.0f;
+    /* Komunikat "Strojenie!" ma priorytet nad normalnym PWR. */
+    if (need_tune_warning) {
+        lcd.setCursor(0, 0);
+        lcd.print("Strojenie!      ");
+    } else {
+        float p_w = measure_power_w();
+        lcd.setCursor(0, 0);
+        lcd.print("PWR=");
+        if (p_w >= 100.0f)     lcd.print((int)p_w);
+        else if (p_w >= 10.0f) lcd.print(p_w, 1);
+        else                   lcd.print(p_w, 2);
+        lcd.print("W");
+        lcd.print(bypass_flag ? "_" : " ");
+        lcd.print(' ');
+        if (display_mode == 0) {
+            uint16_t cp_pf = compute_cp_pf(cap);
+            uint16_t ls_nh = compute_ls_nh(ind);
+            if (SW == CONFIG_LSCP) print_ls_uh(ls_nh);
+            else                   print_cp_pf(cp_pf);
+        } else {
+            print_freq_mhz(current_freq_hz);
+        }
+    }
 
+    /* Dolna linia — SWR + (L/C lub bin), bez zmian względem need_tune_warning. */
     float swr_val = swr;
     if (swr_val < 1.0f)  swr_val = 1.0f;
     if (swr_val > 99.9f) swr_val = 99.9f;
 
-    uint16_t cp_pf = compute_cp_pf(cap);
-    uint16_t ls_nh = compute_ls_nh(ind);
-
-    /* --- Górna linia: PWR=XXXW_ VALUE --- */
-    lcd.setCursor(0, 0);
-    lcd.print("PWR=");
-    {
-        int p_int = (int)(p_w + 0.5f);
-        if (p_int > 999) p_int = 999;
-        if (p_int < 0)   p_int = 0;
-        if (p_int >= 100) {
-            lcd.print((char)('0' + (p_int / 100) % 10));
-            lcd.print((char)('0' + (p_int / 10) % 10));
-            lcd.print((char)('0' + p_int % 10));
-        } else if (p_int >= 10) {
-            lcd.print(' ');
-            lcd.print((char)('0' + (p_int / 10) % 10));
-            lcd.print((char)('0' + p_int % 10));
-        } else {
-            lcd.print(' ');
-            lcd.print(' ');
-            lcd.print((char)('0' + p_int));
-        }
-        lcd.print('W');
-    }
-
-    lcd.print(bypass_flag ? "_" : " ");   /* wskaźnik BYPASS */
-    lcd.print(' ');
-
-    /* --- Wartość po prawej stronie zależna od trybu wyświetlania --- */
-    if (display_mode == 0) {
-        /* Tryb główny: L/C (zgodnie z konfiguracją LsCp/CpLs) */
-        if (SW == CONFIG_LSCP) {
-            print_ls_uh(ls_nh);
-        } else {
-            print_cp_pf(cp_pf);
-        }
-    } else {
-        /* Tryb freq: częstotliwość w MHz */
-        print_freq_mhz(current_freq_hz);
-    }
-
-    /* --- Dolna linia: SWR --- */
     lcd.setCursor(0, 1);
     lcd.print("SWR=");
     if (swr_val >= 10.0f) {
@@ -1253,33 +1281,23 @@ void show_pwr(void)
     }
     lcd.print("  ");
 
-    /* --- Prawa strona dolnej linii zależna od trybu --- */
     if (display_mode == 0) {
-        if (SW == CONFIG_LSCP) {
-            print_cp_pf(cp_pf);
+        uint16_t cp_pf = compute_cp_pf(cap);
+        uint16_t ls_nh = compute_ls_nh(ind);
+        if (SW == CONFIG_LSCP) print_cp_pf(cp_pf);
+        else                   print_ls_uh(ls_nh);
+    } else {
+        int bin = freq_to_bin(current_freq_hz);
+        if (bin < 0) {
+            lcd.print("      ");
+        } else if (bin < 10) {
+            lcd.print("   #");  lcd.print(bin);
+        } else if (bin < 100) {
+            lcd.print("  #");   lcd.print(bin);
         } else {
-            print_ls_uh(ls_nh);
+            lcd.print(" #");    lcd.print(bin);
         }
     }
-    else
-    {
-		/* Tryb freq: numer binu, wyrównany do prawej (kolumny 10..15).
-		 * Format: "   #NN" / "  #NNN" (maks. 4 znaki w kol. 12..15,
-		 * ale rozszerzam do 6 z lewej strony spacjami). */
-		int bin = freq_to_bin(current_freq_hz);
-		if (bin < 0) {
-			lcd.print("      "); /* brak pomiaru — puste */
-		} else if (bin < 10) {
-			lcd.print("   #");
-			lcd.print(bin);
-		} else if (bin < 100) {
-			lcd.print("  #");
-			lcd.print(bin);
-		} else {
-			lcd.print(" #");
-			lcd.print(bin);
-		}
-	}
 }
 
 /* =========================================================================

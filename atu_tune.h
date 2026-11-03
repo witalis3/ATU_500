@@ -38,7 +38,7 @@ typedef enum {
 typedef struct {
     uint8_t  ls;
     uint8_t  cp;
-    uint8_t  config;    /* 0 = LsCp, 1 = CpLs */
+    uint8_t  config;    /* zależnie od ustawienia parametrów CONFIG_LSCP i CONFIG_CPLS */
     uint16_t rl;        /* metryka dopasowania; większa = lepsza */
 } atu_point_t;
 

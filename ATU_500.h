@@ -38,6 +38,8 @@
 #define CZAS_22MS         22
 #define CZAS_250MS        250
 
+#define TUNE_REQUEST_PIN  11   // sygnał do PA (HIGH = włącz tłumik 6 dB)
+#define TX_DETECT_MIN_W   0.5f   // próg detekcji TX (dla auto-load)
 /* ---------------------- Funkcje publiczne ------------------------------ */
 
 /* UI / sterowanie */
