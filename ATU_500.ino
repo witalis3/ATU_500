@@ -66,7 +66,8 @@ static const uint16_t IND_NH[7] = { 50, 100, 220, 450, 1000, 2200, 4400 };
  * Kalibracja z testów: f_comp=0, poprawka 0.999702 (kryształ Nano). */
 #define FREQ_GATE_MS       10
 #define FREQ_DIVIDER       8
-#define FREQ_CAL_FACTOR    0.999702f
+#define FREQ_CAL_FACTOR    0.999499f
+//#define FREQ_CAL_FACTOR   1.0f
 
 #define MODE_BUTTON_PIN   A3   // przełączanie trybu wyświetlania LCD
 
@@ -121,7 +122,7 @@ typedef struct {
 
 static const band_bins_t BAND_BINS[] = {
     {  1800000UL,   20000UL, 10,   0 },   /* 160m: 1.800–2.000 MHz */
-    {  3495000UL,   20000UL, 16,  10 },   /*  80m: 3.495–3.815 MHz */
+    {  3500000UL,   20000UL, 16,  10 },   /*  80m: 3.500–3.820 MHz */
     {  5351500UL,   15000UL,  1,  26 },   /*  60m: 5.3515–5.3665 MHz */
     {  6995000UL,   25000UL,  9,  27 },   /*  40m: 6.995–7.220 MHz */
     { 10095000UL,   30000UL,  2,  36 },   /*  30m: 10.095–10.155 MHz */
@@ -808,6 +809,28 @@ void loop()
 #endif
         }
         tx_active = tx_now;
+        /* --- Sterowanie podświetleniem LCD ---
+         * Podświetlenie włączone gdy:
+         *   - trwa strojenie (tune_flag), albo
+         *   - trwa nadawanie (tx_active, > 0,5 W), albo
+         *   - widoczny komunikat "Strojenie!", albo
+         *   - nie minęło LCD_BACKLIGHT_TIMEOUT_MS od ostatniej aktywności. */
+        {
+            bool activity = tune_flag || tx_active || need_tune_warning;
+            if (activity) {
+                lcd_backlight_last_activity_ms = millis();
+            }
+
+            bool want_on = activity
+                || ((millis() - lcd_backlight_last_activity_ms)
+                    < LCD_BACKLIGHT_TIMEOUT_MS);
+
+            if (want_on != lcd_backlight_on) {
+                lcd_backlight_on = want_on;
+                if (want_on) lcd.backlight();
+                else         lcd.noBacklight();
+            }
+        }
 
         /* --- Auto-load binu — tylko po świeżym pomiarze freq --- */
         if (tx_active && !auto_load_done && freq_fresh
