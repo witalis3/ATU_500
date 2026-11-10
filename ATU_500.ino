@@ -67,15 +67,30 @@ static const uint16_t IND_NH[7] = { 50, 100, 220, 450, 1000, 2200, 4400 };
 #define FREQ_GATE_MS       10
 #define FREQ_DIVIDER       8
 #define FREQ_CAL_FACTOR    0.999499f
-//#define FREQ_CAL_FACTOR   1.0f
 
-#define MODE_BUTTON_PIN   A3   // przełączanie trybu wyświetlania LCD
+/* ToDo Nieaktualne? Próg "złego SWR" przy auto-detekcji anteny.
+ * Jeśli po TX start zmierzony SWR > tej wartości, ATU testuje banki
+ * dla bieżącego binu (jak przy TUNE). */
 
-#include "Arduino.h"
+/* SWR powyżej tej wartości → PA wymaga ochrony (tłumik 6 dB). */
+#define AUTO_SWR_PROTECT_THRESHOLD  3.0f
+
+/* SWR powyżej tej wartości → warto poszukać lepszego banku w binie. */
+#define AUTO_SWR_SEARCH_THRESHOLD   1.5f
+
+/* Czas od TX start do sprawdzenia SWR — musi wystarczyć na stabilizację
+ * ADC i pierwszy pomiar freq. */
+#define AUTO_SWR_CHECK_DELAY_MS  200	// ToDo czy nie zadużo? kiedy to działa?
+
+#define MODE_BUTTON_PIN   A3   // przełączanie trybu wyświetlania LCD button4, prawy górny
+
+//#define SERIAL_RX_BUFFER_SIZE 16
+#include <Arduino.h>
 #include "ATU_500.h"
 
 #include <EEPROM.h>
 #include <math.h>
+#include <string.h>
 
 #include "LiquidCrystal_I2C.h"
 LiquidCrystal_I2C lcd(0x27, 16, 2);
@@ -87,20 +102,56 @@ Adafruit_MCP23X08 mcp_l;
 #include "Bounce2.h"
 Bounce tune_b = Bounce();
 Bounce bypass_b = Bounce();
-bool   bypass_flag = false;   /* true = wszystkie przekaźniki OFF */
+bool bypass_flag = false; /* true = wszystkie przekaźniki OFF */
 Bounce mode_b = Bounce();	// przycisk zmiany wyświetlania
 
 /* Pomiar częstotliwości — nieblokujący, wywoływany co 22 ms */
 #include <FreqCounter.h>
-static uint32_t      current_freq_hz     = 0;    /* Hz, 0 = brak sygnału */
-static bool          freq_measure_active = false;
-static unsigned long freq_measure_start  = 0;
-static uint8_t display_mode = 0;   /* 0 = główny (L/C), 1 = częstotliwość */
+static uint32_t current_freq_hz = 0; /* Hz, 0 = brak sygnału */
+static bool freq_measure_active = false;
+static unsigned long freq_measure_start = 0;
+static uint8_t display_mode = 0; /* 0 = główny (L/C), 1 = częstotliwość */
 /* Nowa logika automatycznego ładowania binu przy nadawaniu. */
-static bool tx_active          = false;   /* czy nadawanie trwa */
-static bool freq_fresh = false;   /* czy freq zmierzona od początku TX */
-static bool auto_load_done     = false;   /* czy próbowaliśmy auto-load w tej sesji TX */
-static bool need_tune_warning  = false;   /* czy pokazać "Strojenie!" na LCD */
+static bool tx_active = false; /* czy nadawanie trwa */
+static bool last_swr_good          = false;  /* czy poprzedni TX zakończył się SWR ≤ 3 */
+static bool band_changed_since_tx  = true;   /* pierwszy TX po starcie = traktuj jak zmianę */
+static bool freq_fresh = false; /* czy freq zmierzona od początku TX */
+static bool auto_load_done = false; /* czy próbowaliśmy auto-load w tej sesji TX */
+static unsigned long tx_start_ms = 0;
+
+static bool need_tune_warning = false; /* czy pokazać "Strojenie!" na LCD */
+
+/* last_bank_per_bin: 2 bity na bin. 3 = nieznany, 0/1/2 = numer banku.
+ * 112 binów × 2 bity = 224 bity = 28 bajtów. */
+static uint8_t last_bank_bits[(TOTAL_BINS * 2 + 7) / 8];   /* 28 B */
+
+/* bin_searched_ok: 1 bit na bin.
+ * 112 binów × 1 bit = 112 bitów = 14 bajtów. */
+static uint8_t bin_searched_bits[(TOTAL_BINS + 7) / 8];    /* 14 B */
+
+/* Dostęp do last_bank (0..2 lub 3 = nieznany). */
+static inline uint8_t get_last_bank(uint8_t bin)
+{
+    return (last_bank_bits[bin >> 2] >> ((bin & 3) * 2)) & 0x03;
+}
+
+static inline void set_last_bank(uint8_t bin, uint8_t val)
+{
+    uint8_t sh = (bin & 3) * 2;
+    last_bank_bits[bin >> 2] =
+        (last_bank_bits[bin >> 2] & ~(0x03 << sh)) | ((val & 0x03) << sh);
+}
+
+/* Dostęp do bin_searched_ok. */
+static inline bool get_searched(uint8_t bin)
+{
+    return (bin_searched_bits[bin >> 3] >> (bin & 7)) & 0x01;
+}
+
+static inline void set_searched(uint8_t bin)
+{
+    bin_searched_bits[bin >> 3] |= (1 << (bin & 7));
+}
 
 /* =========================================================================
  *  Biny częstotliwościowe (per K6JCA).
@@ -114,24 +165,23 @@ static bool need_tune_warning  = false;   /* czy pokazać "Strojenie!" na LCD */
  * ========================================================================= */
 
 typedef struct {
-    uint32_t start_hz;
-    uint32_t size_hz;
-    uint16_t count;
-    uint16_t base;
+	uint32_t start_hz;
+	uint32_t size_hz;
+	uint16_t count;
+	uint16_t base;
 } band_bins_t;
 
-static const band_bins_t BAND_BINS[] = {
-    {  1800000UL,   20000UL, 10,   0 },   /* 160m: 1.800–2.000 MHz */
-    {  3500000UL,   20000UL, 16,  10 },   /*  80m: 3.500–3.820 MHz */
-    {  5351500UL,   15000UL,  1,  26 },   /*  60m: 5.3515–5.3665 MHz */
-    {  6995000UL,   25000UL,  9,  27 },   /*  40m: 6.995–7.220 MHz */
-    { 10095000UL,   30000UL,  2,  36 },   /*  30m: 10.095–10.155 MHz */
-    { 13955000UL,   50000UL,  7,  38 },   /*  20m: 13.955–14.305 MHz */
-    { 18063000UL,   34000UL,  4,  45 },   /*  17m: 18.063–18.199 MHz */
-    { 20995000UL,   50000UL,  9,  49 },   /*  15m: 20.995–21.445 MHz */
-    { 24885000UL,   55000UL,  2,  58 },   /*  12m: 24.885–24.995 MHz */
-    { 27995000UL,   56000UL, 31,  60 },   /*  10m: 27.995–29.731 MHz */
-    { 49995000UL,  200000UL, 10,  91 },   /*   6m: 49.995–51.995 MHz */
+static const band_bins_t BAND_BINS[] = { { 1800000UL, 20000UL, 10, 0 }, /* 160m: 1.800–2.000 MHz */
+{ 3500000UL, 20000UL, 16, 10 }, /*  80m: 3.500–3.820 MHz */
+{ 5351500UL, 15000UL, 1, 26 }, /*  60m: 5.3515–5.3665 MHz */
+{ 6995000UL, 25000UL, 9, 27 }, /*  40m: 6.995–7.220 MHz */
+{ 10095000UL, 30000UL, 2, 36 }, /*  30m: 10.095–10.155 MHz */
+{ 13955000UL, 50000UL, 7, 38 }, /*  20m: 13.955–14.305 MHz */
+{ 18063000UL, 34000UL, 4, 45 }, /*  17m: 18.063–18.199 MHz */
+{ 20995000UL, 50000UL, 9, 49 }, /*  15m: 20.995–21.445 MHz */
+{ 24885000UL, 55000UL, 2, 58 }, /*  12m: 24.885–24.995 MHz */
+{ 27995000UL, 56000UL, 31, 60 }, /*  10m: 27.995–29.731 MHz */
+{ 49995000UL, 200000UL, 10, 91 }, /*   6m: 49.995–51.995 MHz */
 };
 #define BAND_BINS_N   (sizeof(BAND_BINS) / sizeof(BAND_BINS[0]))
 
@@ -141,47 +191,48 @@ static const band_bins_t BAND_BINS[] = {
  *   ...
  *   BAND_6  (10) → 111
  */
-int band_to_bin(uint8_t band_code)
-{
-    if (band_code > 10) return -1;   /* > BAND_6 */
-    return TOTAL_FREQ_BINS + band_code;
+int band_to_bin(uint8_t band_code) {
+	if (band_code > 10)
+		return -1; /* > BAND_6 */
+	return TOTAL_FREQ_BINS + band_code;
 }
 
 /* Znajdź pierwszy freq bin w obrębie pasma (indeks w BAND_BINS[])
  * który ma zapisany bank 0.
  * Zwraca indeks globalny binu (0..TOTAL_FREQ_BINS-1) lub -1. */
-static int band_first_stored_freq_bin(uint8_t band_idx)
-{
-    if (band_idx >= BAND_BINS_N) return -1;
+static int band_first_stored_freq_bin(uint8_t band_idx) {
+	if (band_idx >= BAND_BINS_N)
+		return -1;
 
-    const band_bins_t *b = &BAND_BINS[band_idx];
-    for (uint16_t k = 0; k < b->count; k++) {
-        uint16_t bin_global = b->base + k;
-        atu_point_t p;
-        if (eeprom_bin_read((uint8_t)bin_global, 0, &p)) {
-            return bin_global;
-        }
-    }
-    return -1;
+	const band_bins_t *b = &BAND_BINS[band_idx];
+	for (uint16_t k = 0; k < b->count; k++) {
+		uint16_t bin_global = b->base + k;
+		atu_point_t p;
+		if (eeprom_bin_read((uint8_t) bin_global, 0, &p)) {
+			return bin_global;
+		}
+	}
+	return -1;
 }
 
 /* Mapowanie częstotliwości [Hz] → globalny indeks binu.
  * Zwraca -1, gdy częstotliwość poza wszystkimi pasmami. */
-int freq_to_bin(uint32_t freq_hz)
-{
-    if (freq_hz == 0) return -1;
+int freq_to_bin(uint32_t freq_hz) {
+	if (freq_hz == 0)
+		return -1;
 
-    for (uint8_t i = 0; i < BAND_BINS_N; i++) {
-        const band_bins_t *b = &BAND_BINS[i];
-        uint32_t band_end = b->start_hz + (uint32_t)b->size_hz * b->count;
-        if (freq_hz >= b->start_hz && freq_hz < band_end) {
-            uint32_t off = freq_hz - b->start_hz;
-            uint16_t bin_in_band = off / b->size_hz;
-            if (bin_in_band >= b->count) bin_in_band = b->count - 1;
-            return b->base + bin_in_band;
-        }
-    }
-    return -1;
+	for (uint8_t i = 0; i < BAND_BINS_N; i++) {
+		const band_bins_t *b = &BAND_BINS[i];
+		uint32_t band_end = b->start_hz + (uint32_t) b->size_hz * b->count;
+		if (freq_hz >= b->start_hz && freq_hz < band_end) {
+			uint32_t off = freq_hz - b->start_hz;
+			uint16_t bin_in_band = off / b->size_hz;
+			if (bin_in_band >= b->count)
+				bin_in_band = b->count - 1;
+			return b->base + bin_in_band;
+		}
+	}
+	return -1;
 }
 
 /* ---------------------- Zmienne globalne ------------------------------- */
@@ -189,31 +240,31 @@ int freq_to_bin(uint32_t freq_hz)
 byte pk_pwr_cnt, p_cnt, Auto;
 static byte ind = 0, cap = 0, SW = 0xFF, step_cap = 0, step_ind = 0;
 static byte L_mult = 4, C_mult = 4;
-static int  min_for_start = 0x05, max_for_start = 0x00;
-int  forward, forward_max, PWR, SWR, P_max;
+static int min_for_start = 0x05, max_for_start = 0x00;
+int forward, forward_max, PWR, SWR, P_max;
 unsigned long czas_22ms, czas_250ms;
 bool t22ms_flag, t250ms_flag, tune_flag;
-static unsigned long tune_press_start_ms  = 0;
-static bool          tune_long_press_fired = false;
-static bool          force_tune_flag       = false;
+static unsigned long tune_press_start_ms = 0;
+static bool tune_long_press_fired = false;
+static bool force_tune_flag = false;
 /* Ustawiane, gdy TUNE zostanie naciśnięty w trakcie strojenia. Wykrywane
  * wewnątrz abort_requested()/power_ok(); widoczne dla kolejnych wywołań. */
 static bool tune_abort_flag = false;
-static bool          lcd_backlight_on = true;
+static bool lcd_backlight_on = true;
 static unsigned long lcd_backlight_last_activity_ms = 0;
 /* Zapamiętany stan L/C/cfg z chwili wejścia w BYPASS — przywracany
  * przy wyjściu, żeby BYPASS nie gubił ustawienia wybranego przez TUNE. */
 static uint8_t bypass_saved_ind = 0;
 static uint8_t bypass_saved_cap = 0;
-static uint8_t bypass_saved_sw  = 0;
+static uint8_t bypass_saved_sw = 0;
 static uint8_t bypass_saved_band = 0xFF;
 
 byte L_invert = 0;
 
 uint16_t adc_fwd;
 uint16_t adc_rev;
-float    rl_db;
-float    swr;
+float rl_db;
+float swr;
 
 atu_hw_t hw;
 atu_band_params_t atu_band_params;
@@ -221,32 +272,32 @@ atu_band_params_t atu_band_params;
 /* ---------------------- Union BAND DATA -------------------------------- */
 
 union swaper {
-    byte bajt;
-    struct {
-        unsigned char b0 :1;
-        unsigned char b1 :1;
-        unsigned char b2 :1;
-        unsigned char b3 :1;
-        unsigned char b4 :1;
-        unsigned char b5 :1;
-        unsigned char b6 :1;
-        unsigned char b7 :1;
-    } bit;
+	byte bajt;
+	struct {
+		unsigned char b0 :1;
+		unsigned char b1 :1;
+		unsigned char b2 :1;
+		unsigned char b3 :1;
+		unsigned char b4 :1;
+		unsigned char b5 :1;
+		unsigned char b6 :1;
+		unsigned char b7 :1;
+	} bit;
 };
 
 enum {
-    BAND_160 = 0,
-    BAND_80,
-    BAND_60,
-    BAND_40,
-    BAND_30,
-    BAND_20,
-    BAND_17,
-    BAND_15,
-    BAND_12,
-    BAND_10,
-    BAND_6,
-    BAND_NUM
+	BAND_160 = 0,
+	BAND_80,
+	BAND_60,
+	BAND_40,
+	BAND_30,
+	BAND_20,
+	BAND_17,
+	BAND_15,
+	BAND_12,
+	BAND_10,
+	BAND_6,
+	BAND_NUM
 };
 
 byte current_band = 0x53;
@@ -272,179 +323,174 @@ byte current_band = 0x53;
 /* Punkty kalibracyjne: (mV_in, mV_out).
  * mV_out = mV_in + offset z tabeli. Punkt (0,0) dodany, żeby
  * charakterystyka przechodziła przez zero (fizycznie poprawne). */
-static const struct { int in; int out; } ATU_CAL[] =
-{
-    {    0,     0},
-    {  171,   376},   /* 171 + 205 */
-    {  328,   543},   /* 328 + 215 */
-    {  582,   808},   /* 582 + 226 */
-    {  820,  1061},   /* 820 + 241 */
-    { 1100,  1350},   /* 1100 + 250 */
-    { 2181,  2441},
-    { 3322,  3592},
-    { 4623,  4903},
-    { 5862,  6152},
-    { 7146,  7446},
-    { 8502,  8812},
-    {10500, 10820},
-};
+static const struct {
+	int in;
+	int out;
+} ATU_CAL[] = {  { 0, 0 }, { 171, 376 }, /* 171 + 205 */
+{ 328, 543 }, /* 328 + 215 */
+{ 582, 808 }, /* 582 + 226 */
+{ 820, 1061 }, /* 820 + 241 */
+{ 1100, 1350 }, /* 1100 + 250 */
+{ 2181, 2441 }, { 3322, 3592 }, { 4623, 4903 }, { 5862, 6152 }, { 7146, 7446 },
+		{ 8502, 8812 }, { 10500, 10820 }, };
 #define ATU_CAL_N (sizeof(ATU_CAL) / sizeof(ATU_CAL[0]))
 
-static int correction(int input)
-{
-    if (input <= 0) return 0;
-    if (input >= ATU_CAL[ATU_CAL_N - 1].in) {
-        /* Powyżej ostatniego punktu — kontynuacja z ostatnim offsetem */
-        return input + (ATU_CAL[ATU_CAL_N - 1].out - ATU_CAL[ATU_CAL_N - 1].in);
-    }
-    for (int i = 0; i < ATU_CAL_N - 1; i++) {
-        if (input <= ATU_CAL[i + 1].in) {
-            int dx = ATU_CAL[i + 1].in  - ATU_CAL[i].in;
-            int dy = ATU_CAL[i + 1].out - ATU_CAL[i].out;
-            int x  = input - ATU_CAL[i].in;
-            return ATU_CAL[i].out + (x * dy) / dx;
-        }
-    }
-    return input;
+static int correction(int input) {
+	if (input <= 0)
+		return 0;
+	if (input >= ATU_CAL[ATU_CAL_N - 1].in) {
+		/* Powyżej ostatniego punktu — kontynuacja z ostatnim offsetem */
+		return input + (ATU_CAL[ATU_CAL_N - 1].out - ATU_CAL[ATU_CAL_N - 1].in);
+	}
+	for (int i = 0; i < ATU_CAL_N - 1; i++) {
+		if (input <= ATU_CAL[i + 1].in) {
+			int dx = ATU_CAL[i + 1].in - ATU_CAL[i].in;
+			int dy = ATU_CAL[i + 1].out - ATU_CAL[i].out;
+			int x = input - ATU_CAL[i].in;
+			return ATU_CAL[i].out + (x * dy) / dx;
+		}
+	}
+	return input;
 }
 
-float adc_to_v_rf(uint16_t adc)
-{
-    /* Prosta konwersja ADC → napięcie detektora [V].
-     * Bez correction() — dioda liniowa w zakresie pracy 50–500 W.
-     * Współczynnik 1.08 koryguje systematyczne zaniżenie pomiaru
-     * (wynik pomiarów porównawczych: 50–500 W). */
-    return adc * (ADC_VREF_MV / 1024.0f) / 1000.0f * 1.08f;
+float adc_to_v_rf(uint16_t adc) {
+	/* Prosta konwersja ADC → napięcie detektora [V].
+	 * Bez correction() — dioda liniowa w zakresie pracy 50–500 W.
+	 * Współczynnik 1.08 koryguje systematyczne zaniżenie pomiaru
+	 * (wynik pomiarów porównawczych: 50–500 W). */
+	return adc * (ADC_VREF_MV / 1024.0f) / 1000.0f * 1.08f;
 }
 
 /* =========================================================================
  *  Filtr medianowy ADC — MUSI być przed sample_fwd_ref
  * ========================================================================= */
 
-uint16_t readADC_Filtered(uint8_t pin)
-{
-    uint16_t sum = 0;
-    uint16_t minVal = 1023;
-    uint16_t maxVal = 0;
+uint16_t readADC_Filtered(uint8_t pin) {
+	uint16_t sum = 0;
+	uint16_t minVal = 1023;
+	uint16_t maxVal = 0;
 
-    for (uint8_t i = 0; i < 8; i++) {
-        uint16_t val = analogRead(pin);
-        sum += val;
-        if (val < minVal) minVal = val;
-        if (val > maxVal) maxVal = val;
-    }
-    sum -= (minVal + maxVal);
-    return sum / 6;
+	for (uint8_t i = 0; i < 8; i++) {
+		uint16_t val = analogRead(pin);
+		sum += val;
+		if (val < minVal)
+			minVal = val;
+		if (val > maxVal)
+			maxVal = val;
+	}
+	sum -= (minVal + maxVal);
+	return sum / 6;
 }
 
 /* =========================================================================
  *  Mostki sprzętowe dla atu_tune()
  * ========================================================================= */
 
-bool set_relays(uint8_t ls, uint8_t cp, uint8_t config)
-{
-    set_sw(config);
-    if (L_invert == 0) {
-        mcp_l.writeGPIO(ls);
-        mcp_c.writeGPIO(cp);
-    } else {
-        mcp_l.writeGPIO((uint8_t)~ls);
-        mcp_c.writeGPIO((uint8_t)~cp);
-    }
+bool set_relays(uint8_t ls, uint8_t cp, uint8_t config) {
+	set_sw(config);
+	if (L_invert == 0) {
+		mcp_l.writeGPIO(ls);
+		mcp_c.writeGPIO(cp);
+	} else {
+		mcp_l.writeGPIO((uint8_t) ~ls);
+		mcp_c.writeGPIO((uint8_t) ~cp);
+	}
 
 #ifdef DEBUG
-    static uint8_t last_ls = 0xFF, last_cp = 0xFF;
-    if (ls != last_ls || cp != last_cp) {
-        last_ls = ls;
-        last_cp = cp;
-        Serial.print("set_relays: ls=");
-        Serial.print(ls);
-        Serial.print(" cp=");
-        Serial.print(cp);
-        Serial.print(" rb_l=0x");
-        Serial.print(mcp_l.readGPIO(), HEX);
-        Serial.print(" rb_c=0x");
-        Serial.println(mcp_c.readGPIO(), HEX);
-    }
+	static uint8_t last_ls = 0xFF, last_cp = 0xFF;
+	if (ls != last_ls || cp != last_cp) {
+		last_ls = ls;
+		last_cp = cp;
+		Serial.print("set_relays: ls=");
+		Serial.print(ls);
+		Serial.print(" cp=");
+		Serial.print(cp);
+		Serial.print(" rb_l=0x");
+		Serial.print(mcp_l.readGPIO(), HEX);
+		Serial.print(" rb_c=0x");
+		Serial.println(mcp_c.readGPIO(), HEX);
+	}
 #endif
-    return true;
+	return true;
 }
 
-void sample_fwd_ref(uint16_t *fwd, uint16_t *rev)
-{
-    adc_fwd = readADC_Filtered(FWD_PIN);
-    adc_rev = readADC_Filtered(REF_PIN);
-    if (fwd) *fwd = adc_fwd;
-    if (rev) *rev = adc_rev;
+void sample_fwd_ref(uint16_t *fwd, uint16_t *rev) {
+	adc_fwd = readADC_Filtered(FWD_PIN);
+	adc_rev = readADC_Filtered(REF_PIN);
+	if (fwd)
+		*fwd = adc_fwd;
+	if (rev)
+		*rev = adc_rev;
 }
 
-int16_t read_rl(uint16_t adc_fwd_in, uint16_t adc_rev_in,
-                float *rl_db_out, float *swr_out)
-{
-    /* SWR i RL liczymy z surowych ADC (bez correction()).
-     * Uzasadnienie fizyczne: FWD i REV przechodzą przez identyczne
-     * detektory, więc ich stosunek jest niezależny od nieliniowości
-     * diody — niezależnie od tego, czy jest w obszarze kwadratowym,
-     * liniowym, czy na kolanie. correction() stosujemy tylko do
-     * pomiaru mocy (bezwzględny poziom FWD). */
+int16_t read_rl(uint16_t adc_fwd_in, uint16_t adc_rev_in, float *rl_db_out,
+		float *swr_out) {
+	/* SWR i RL liczymy z surowych ADC (bez correction()).
+	 * Uzasadnienie fizyczne: FWD i REV przechodzą przez identyczne
+	 * detektory, więc ich stosunek jest niezależny od nieliniowości
+	 * diody — niezależnie od tego, czy jest w obszarze kwadratowym,
+	 * liniowym, czy na kolanie. correction() stosujemy tylko do
+	 * pomiaru mocy (bezwzględny poziom FWD). */
 
-    if (adc_fwd_in < 50) {           /* za mało sygnału do wiarygodnego SWR */
-        *rl_db_out = 0.0f;
-        *swr_out   = 99.9f;
-        return -1;
-    }
+	if (adc_fwd_in < 50) { /* za mało sygnału do wiarygodnego SWR */
+		*rl_db_out = 0.0f;
+		*swr_out = 99.9f;
+		return -1;
+	}
 
-    float gamma = (float)adc_rev_in / (float)adc_fwd_in;
-    if (gamma >= 0.99f) gamma = 0.99f;      /* zabezpieczenie */
+	float gamma = (float) adc_rev_in / (float) adc_fwd_in;
+	if (gamma >= 0.99f)
+		gamma = 0.99f; /* zabezpieczenie */
 
-    *swr_out   = (1.0f + gamma) / (1.0f - gamma);
-    *rl_db_out = -20.0f * log10f(gamma);    /* gamma==0 → ochrona */
-    if (gamma <= 0.0f) *rl_db_out = 40.0f;
+	*swr_out = (1.0f + gamma) / (1.0f - gamma);
+	*rl_db_out = -20.0f * log10f(gamma); /* gamma==0 → ochrona */
+	if (gamma <= 0.0f)
+		*rl_db_out = 40.0f;
 
-    return 0;
+	return 0;
 }
 
-bool abort_requested(void)
-{
-    if (!tune_flag) return false;
-    if (tune_abort_flag) return true;
+bool abort_requested(void) {
+	if (!tune_flag)
+		return false;
+	if (tune_abort_flag)
+		return true;
 
-    tune_b.update();
-    if (tune_b.fell()) {
+	tune_b.update();
+	if (tune_b.fell()) {
 #ifdef DEBUG
-        Serial.println("abort_requested: TUNE -> abort");
+		Serial.println("abort_requested: TUNE -> abort");
 #endif
-        tune_abort_flag = true;
-        return true;
-    }
-    return false;
+		tune_abort_flag = true;
+		return true;
+	}
+	return false;
 }
 
-void delay_ms(uint16_t ms)
-{
-    delay(ms);
+void delay_ms(uint16_t ms) {
+	delay(ms);
 }
 
-bool power_ok(void)
-{
-    static bool warning_shown = false;
+bool power_ok(void) {
+	static bool warning_shown = false;
 
-    while (1) {
-        if (abort_requested()) return false;
+	while (1) {
+		if (abort_requested())
+			return false;
 
-        float v_fwd_det  = adc_to_v_rf(adc_fwd);
-        float v_fwd_line = v_fwd_det * K_DIVIDER * K_MULT;
-        float p          = (v_fwd_line * v_fwd_line) / 100.0f;
+		float v_fwd_det = adc_to_v_rf(adc_fwd);
+		float v_fwd_line = v_fwd_det * K_DIVIDER * K_MULT;
+		float p = (v_fwd_line * v_fwd_line) / 100.0f;
 
 #ifdef DEBUG
-        Serial.print("power_ok: fwd=");
-        Serial.print(adc_fwd);
-        Serial.print(" p=");
-        Serial.print(p, 1);
-        Serial.print(" -> ");
-        Serial.println((p >= ATU_TUNE_POWER_MIN_W && p < ATU_TUNE_POWER_MAX_W)
-                       ? "OK"
-                       : (p < ATU_TUNE_POWER_MIN_W ? "LOW" : "HIGH"));
+		Serial.print("power_ok: fwd=");
+		Serial.print(adc_fwd);
+		Serial.print(" p=");
+		Serial.print(p, 1);
+		Serial.print(" -> ");
+		Serial.println(
+				(p >= ATU_TUNE_POWER_MIN_W && p < ATU_TUNE_POWER_MAX_W) ?
+						"OK" : (p < ATU_TUNE_POWER_MIN_W ? "LOW" : "HIGH"));
 #endif
 
 		if (p >= ATU_TUNE_POWER_MIN_W && p < ATU_TUNE_POWER_MAX_W) {
@@ -478,342 +524,423 @@ bool power_ok(void)
 			return true;
 		}
 
-        /* Moc poza zakresem — komunikat + bieżąca moc. */
-        lcd.setCursor(0, 0);
-        if (p < ATU_TUNE_POWER_MIN_W)
-            lcd.print("Zwieksz moc     ");
-        else
-            lcd.print("Zmniejsz moc    ");
+		/* Moc poza zakresem — komunikat + bieżąca moc. */
+		lcd.setCursor(0, 0);
+		if (p < ATU_TUNE_POWER_MIN_W)
+			lcd.print("Zwieksz moc     ");
+		else
+			lcd.print("Zmniejsz moc    ");
 
-        lcd.setCursor(0, 1);
-        lcd.print("P=");
-        if (p < 10.0f)       lcd.print(p, 2);
-        else if (p < 100.0f) lcd.print(p, 1);
-        else                 lcd.print((int)p);
-        lcd.print("W   ");
+		lcd.setCursor(0, 1);
+		lcd.print("P=");
+		if (p < 10.0f)
+			lcd.print(p, 2);
+		else if (p < 100.0f)
+			lcd.print(p, 1);
+		else
+			lcd.print((int) p);
+		lcd.print("W   ");
 
-        warning_shown = true;
+		warning_shown = true;
 
-        delay(50);
-        sample_fwd_ref(NULL, NULL);
-    }
+		delay(50);
+		sample_fwd_ref(NULL, NULL);
+	}
 }
 
-void hw_init(void)
-{
-    hw.set_relays      = set_relays;
-    hw.sample_fwd_ref  = sample_fwd_ref;
-    hw.read_rl         = read_rl;
-    hw.power_ok        = power_ok;
-    hw.abort_requested = abort_requested;
-    hw.delay_ms        = delay_ms;
+void hw_init(void) {
+	hw.set_relays = set_relays;
+	hw.sample_fwd_ref = sample_fwd_ref;
+	hw.read_rl = read_rl;
+	hw.power_ok = power_ok;
+	hw.abort_requested = abort_requested;
+	hw.delay_ms = delay_ms;
 }
 /* Zmierz SWR dla danego ustawienia przekaźników.
  * Wymaga obecności sygnału (power_ok()). Zwraca false, jeśli nie da się
  * zmierzyć (brak RF albo odczyt niepoprawny). */
-static bool measure_swr_for(uint8_t ls, uint8_t cp, uint8_t cfg, float *swr_out)
-{
-    set_relays(ls, cp, cfg);
-    delay(22);                       /* jak ATU_SETTLE_MS w atu_tune */
 
-    uint16_t fwd = 0, rev = 0;
-    sample_fwd_ref(&fwd, &rev);
+static bool measure_swr_for(uint8_t ls, uint8_t cp, uint8_t cfg,
+		float *swr_out) {
+	set_relays(ls, cp, cfg);
+	delay(120); /* było 50 — ALC w PA potrzebuje czasu */
 
-    if (!power_ok()) return false;
+	float samples[5];
+	for (int i = 0; i < 5; i++) {
+		uint16_t fwd = 0, rev = 0;
+		sample_fwd_ref(&fwd, &rev);
+		if (!power_ok())
+			return false;
 
-    float rl_db_val = 0.0f;
-    float swr_val   = 99.9f;
-    if (read_rl(fwd, rev, &rl_db_val, &swr_val) < 0) return false;
+		float rl_db_val = 0.0f;
+		float swr_val = 99.9f;
+		if (read_rl(fwd, rev, &rl_db_val, &swr_val) < 0)
+			return false;
+		samples[i] = swr_val;
+		delay(10);
+	}
 
-    if (swr_out) *swr_out = swr_val;
-    return true;
+	/* Sortowanie bąbelkowe 5 próbek + mediana (indeks 2).
+	 * Mediana z 5 filtruje do 2 outlierów (mediana z 3 tylko 1). */
+	for (int i = 0; i < 5; i++) {
+		for (int j = i + 1; j < 5; j++) {
+			if (samples[i] > samples[j]) {
+				float t = samples[i];
+				samples[i] = samples[j];
+				samples[j] = t;
+			}
+		}
+	}
+	*swr_out = samples[2];
+	return true;
 }
 
-/* -> stare! Przejrzyj wszystkie banki dla danego pasma, zmierz SWR dla każdego,
- * wybierz najlepszy. Jeśli najlepszy <= ATU_BANK_ACCEPT_SWR — zastosuj
- * i zwróć true. W przeciwnym razie zwróć false (trzeba pełne strojenie). */
+/* Testuje wszystkie banki w binie, wybiera najlepszy i ZAWSZE go stosuje.
+ * Zwraca true, gdy jakikolwiek bank istnieje.
+ * SWR zwycięzcy w *swr_out (do decyzji o ostrzeżeniu "Strojenie!"). */
 
-static bool try_stored_banks(int bin, atu_point_t *best_out)
-{
-    if (bin < 0 || bin >= TOTAL_BINS) return false;
+static bool try_stored_banks(int bin, atu_point_t *best_out, float *swr_out) {
+	if (bin < 0 || bin >= TOTAL_BINS)
+		return false;
 
-    float      best_swr = 99.9f;
-    atu_point_t best_pt = { 0, 0, 0, 0 };
-    bool       found    = false;
+	float best_swr = 99.9f;
+	atu_point_t best_pt = { 0, 0, 0, 0 };
+	int best_bank = -1;
+	bool found = false;
 
-    for (uint8_t bank = 0; bank < 3; bank++) {
-        atu_point_t p;
-        if (!eeprom_bin_read(bin, bank, &p)) continue;
+	for (uint8_t bank = 0; bank < 3; bank++) {
+		atu_point_t p;
+		if (!eeprom_bin_read(bin, bank, &p))
+			continue;
 
-        float swr_meas;
-        if (!measure_swr_for(p.ls, p.cp, p.config, &swr_meas)) continue;
-
-#ifdef DEBUG
-        Serial.print("bin ");  Serial.print(bin);
-        Serial.print(" bank "); Serial.print(bank);
-        Serial.print(": Ls=");  Serial.print(p.ls);
-        Serial.print(" Cp=");   Serial.print(p.cp);
-        Serial.print(" cfg=");  Serial.print(p.config);
-        Serial.print(" -> SWR="); Serial.println(swr_meas, 2);
-#endif
-
-        if (swr_meas < best_swr) {
-            best_swr = swr_meas;
-            best_pt  = p;
-        }
-        found = true;
-    }
-
-    if (!found) return false;
+		float swr_meas;
+		if (!measure_swr_for(p.ls, p.cp, p.config, &swr_meas))
+			continue;
 
 #ifdef DEBUG
-    Serial.print("Najlepszy bin "); Serial.print(bin);
-    Serial.print(": SWR=");         Serial.print(best_swr, 2);
-    Serial.println(best_swr <= ATU_BANK_ACCEPT_SWR ? " -> akceptuje" : " -> stroje");
+		Serial.print("bin ");
+		Serial.print(bin);
+		Serial.print(" bank ");
+		Serial.print(bank);
+		Serial.print(": Ls=");
+		Serial.print(p.ls);
+		Serial.print(" Cp=");
+		Serial.print(p.cp);
+		Serial.print(" cfg=");
+		Serial.print(p.config);
+		Serial.print(" -> SWR=");
+		Serial.println(swr_meas, 2);
 #endif
 
-    if (best_swr <= ATU_BANK_ACCEPT_SWR) {
-        SW = 0xFF;
-        set_relays(best_pt.ls, best_pt.cp, best_pt.config);
-        ind = best_pt.ls;
-        cap = best_pt.cp;
-        if (best_out) *best_out = best_pt;
-        return true;
-    }
-    return false;
+		if (swr_meas < best_swr) {
+			best_swr = swr_meas;
+			best_pt = p;
+			best_bank = bank;
+		}
+		found = true;
+	}
+
+	if (!found)
+		return false;
+
+	/* Zawsze zastosuj najlepszy bank — nawet jeśli SWR > 1,5. */
+	SW = 0xFF;
+	set_relays(best_pt.ls, best_pt.cp, best_pt.config);
+	ind = best_pt.ls;
+	cap = best_pt.cp;
+    set_last_bank((uint8_t)bin, (uint8_t)best_bank);
+
+#ifdef DEBUG
+	Serial.print("Zapamietano bank ");
+	Serial.print(best_bank);
+	Serial.print(" dla binu ");
+	Serial.print(bin);
+	Serial.print(" (SWR=");
+	Serial.print(best_swr, 2);
+	Serial.println(
+			best_swr <= ATU_BANK_ACCEPT_SWR ?
+					", OK]" : ", zly -> TUNE wymagane]");
+#endif
+
+	if (best_out)
+		*best_out = best_pt;
+	if (swr_out)
+		*swr_out = best_swr;
+	return true;
 }
 
 /* =========================================================================
  *  Setup / Loop
  * ========================================================================= */
 
-void setup()
-{
-    lcd.init();
-    lcd.noCursor();
-    lcd.backlight();
-    lcd_backlight_last_activity_ms = millis();
+void setup() {
+	memset(last_bank_bits, 0xFF, sizeof(last_bank_bits));      /* wszystkie = 3 (nieznany) */
+	memset(bin_searched_bits, 0, sizeof(bin_searched_bits));   /* wszystkie = 0 (niesprawdzone) */
+
+	/* Zapamietaj przyczyne resetu zanim zresetujemy rejestr. */
+    uint8_t reset_cause = MCUSR;
+    MCUSR = 0;   /* wyczysc dla przyszlych resetow */
+
+	lcd.init();
+	lcd.noCursor();
+	lcd.backlight();
+	lcd_backlight_last_activity_ms = millis();
 
 #ifdef DEBUG or CZAS_STROJENIA
-    Serial.begin(115200);
-    Serial.println("setup poczatek");
+	Serial.begin(115200);
+	Serial.println("setup poczatek");
 #endif
 
-    mcp_l.begin_I2C(0x21);
-    mcp_l.writeGPIO(0x0);
-    for (int i = 0; i < 8; i++) mcp_l.pinMode(i, OUTPUT);
+	mcp_l.begin_I2C(0x21);
+	mcp_l.writeGPIO(0x0);
+	for (int i = 0; i < 8; i++)
+		mcp_l.pinMode(i, OUTPUT);
 
-    mcp_c.begin_I2C(0x20);
-    mcp_c.writeGPIO(0x0);
-    for (int i = 0; i < 8; i++) mcp_c.pinMode(i, OUTPUT);
+	mcp_c.begin_I2C(0x20);
+	mcp_c.writeGPIO(0x0);
+	for (int i = 0; i < 8; i++)
+		mcp_c.pinMode(i, OUTPUT);
 
-    pinMode(SW_PIN, OUTPUT);
-    digitalWrite(SW_PIN, LOW);
+	pinMode(SW_PIN, OUTPUT);
+	digitalWrite(SW_PIN, LOW);
 
-    pinMode(BAND0_PIN, INPUT_PULLUP);
-    pinMode(BAND1_PIN, INPUT_PULLUP);
-    pinMode(BAND2_PIN, INPUT_PULLUP);
-    pinMode(BAND3_PIN, INPUT_PULLUP);
-    /* TUNE_REQUEST do PA — aktywny wysoki; na start wyłączony. */
-    pinMode(TUNE_REQUEST_PIN, OUTPUT);
-    digitalWrite(TUNE_REQUEST_PIN, LOW);
+	pinMode(BAND0_PIN, INPUT_PULLUP);
+	pinMode(BAND1_PIN, INPUT_PULLUP);
+	pinMode(BAND2_PIN, INPUT_PULLUP);
+	pinMode(BAND3_PIN, INPUT_PULLUP);
+	/* TUNE_REQUEST do PA — aktywny wysoki; na start wyłączony. */
+	pinMode(TUNE_REQUEST_PIN, OUTPUT);
+	digitalWrite(TUNE_REQUEST_PIN, LOW);
 
-    tune_b.attach(TUNE_BUTTON_PIN, INPUT_PULLUP);
-    tune_b.interval(20);
+	tune_b.attach(TUNE_BUTTON_PIN, INPUT_PULLUP);
+	tune_b.interval(20);
 
-    bypass_b.attach(BYPASS_BUTTON_PIN, INPUT_PULLUP);
-    bypass_b.interval(20);
+	bypass_b.attach(BYPASS_BUTTON_PIN, INPUT_PULLUP);
+	bypass_b.interval(20);
 
-    mode_b.attach(MODE_BUTTON_PIN, INPUT_PULLUP);
-    mode_b.interval(20);
+	mode_b.attach(MODE_BUTTON_PIN, INPUT_PULLUP);
+	mode_b.interval(20);
 
-    hw_init();
+	hw_init();
+    /* Pomiar wolnej RAM (bez Serial). */
+    {
+        extern int __heap_start, *__brkval;
+        int v;
+        int free_ram = (int)&v - (__brkval == 0 ? (int)&__heap_start : (int)__brkval);
 
+        lcd.setCursor(0, 1);
+        lcd.print("RAM=");
+        lcd.print(free_ram);
+        lcd.print("   ");
+        delay(3000);
+        lcd.clear();
+    }
+/*
+	lcd.setCursor(0, 0);
+    if (reset_cause & (1 << PORF))   lcd.print("POR  ");       Power-On Reset
+    else if (reset_cause & (1 << BORF))  lcd.print("BOR  ");   Brown-Out!
+    else if (reset_cause & (1 << WDRF))  lcd.print("WDR  ");   Watchdog!
+    else if (reset_cause & (1 << EXTRF)) lcd.print("EXT  ");   reset button
+    else                                 lcd.print("?    ");
+    delay(3000);    daj 3 s zeby odczytac
+*/
+    /* Licznik resetów w EEPROM (adres 1019 — wolne miejsce). */
+    #define EEPROM_ADDR_BOOTCOUNT  1019
+    uint16_t boot_count;
+    EEPROM.get(EEPROM_ADDR_BOOTCOUNT, boot_count);
+    if (boot_count == 0xFFFF || boot_count > 65000) boot_count = 0;
+    boot_count++;
+    EEPROM.put(EEPROM_ADDR_BOOTCOUNT, boot_count);
+
+/*
+     Pokaż na LCD przez 2 s.
     lcd.setCursor(0, 0);
-    lcd.print("ATU-500");
-    delay(500);
+    lcd.print("Boot#");
+    lcd.print(boot_count);
+    lcd.print("        ");
+    delay(1000);
     lcd.clear();
+*/
 
-    /* Diody statusu SWR — aktywne w stanie niskim (anody do +5V).
-     * Na start obie zgaszone. */
-    pinMode(GREEN_LED_PIN, OUTPUT);
-    pinMode(RED_LED_PIN, OUTPUT);
-    digitalWrite(GREEN_LED_PIN, HIGH);
-    digitalWrite(RED_LED_PIN, HIGH);
-    czas_22ms  = millis();
-    czas_250ms = millis();
+
+    lcd.clear();
+	lcd.setCursor(0, 0);
+	lcd.print("ATU-500");
+	delay(500);
+	lcd.clear();
+
+	/* Diody statusu SWR — aktywne w stanie niskim (anody do +5V).
+	 * Na start obie zgaszone. */
+	pinMode(GREEN_LED_PIN, OUTPUT);
+	pinMode(RED_LED_PIN, OUTPUT);
+	digitalWrite(GREEN_LED_PIN, HIGH);
+	digitalWrite(RED_LED_PIN, HIGH);
+	czas_22ms = millis();
+	czas_250ms = millis();
 }
 
 /* Nieblokujący pomiar częstotliwości. Wywoływać cyklicznie (np. co 22 ms).
  * Pierwsze wywołanie startuje bramkę, kolejne sprawdzają gotowość.
  * Zwraca true, gdy w tej iteracji odczytano nowy wynik. */
-static bool freq_update(void)
-{
-    if (!freq_measure_active) {
-        FreqCounter::start(FREQ_GATE_MS);
-        freq_measure_active = true;
-        freq_measure_start  = millis();
-        return false;
-    }
+static bool freq_update(void) {
+	if (!freq_measure_active) {
+		FreqCounter::start(FREQ_GATE_MS);
+		freq_measure_active = true;
+		freq_measure_start = millis();
+		return false;
+	}
 
-    if (FreqCounter::f_ready) {
-        uint32_t raw = FreqCounter::f_freq;
-        /* raw to liczba impulsów w bramce. Konwersja:
-         *   f_rf_hz = raw × divider × (1000/gate_ms) × kalibracja */
-        uint32_t f = (uint32_t)((float)raw
-                     * (float)FREQ_DIVIDER
-                     * (1000.0f / (float)FREQ_GATE_MS)
-                     * FREQ_CAL_FACTOR);
-        current_freq_hz = f;
-        freq_measure_active = false;
+	if (FreqCounter::f_ready) {
+		uint32_t raw = FreqCounter::f_freq;
+		/* raw to liczba impulsów w bramce. Konwersja:
+		 *   f_rf_hz = raw × divider × (1000/gate_ms) × kalibracja */
+		uint32_t f = (uint32_t) ((float) raw * (float) FREQ_DIVIDER
+				* (1000.0f / (float) FREQ_GATE_MS) * FREQ_CAL_FACTOR);
+		current_freq_hz = f;
+		freq_measure_active = false;
 
-        //Serial.print("FREQ: "); Serial.print(current_freq_hz);
-        //Serial.println(" Hz");
+		//Serial.print("FREQ: "); Serial.print(current_freq_hz);
+		//Serial.println(" Hz");
 
-        return true;
-    }
+		return true;
+	}
 
-    /* Safety timeout — gdyby bramka nie wystartowała (brak sygnału?) */
-    if ((millis() - freq_measure_start) > (FREQ_GATE_MS * 20UL)) {
-        FreqCounter::start(0);          /* abort */
-        freq_measure_active = false;
-        current_freq_hz = 0;
-    }
-    return false;
+	/* Safety timeout — gdyby bramka nie wystartowała (brak sygnału?) */
+	if ((millis() - freq_measure_start) > (FREQ_GATE_MS * 20UL)) {
+		FreqCounter::start(0); /* abort */
+		freq_measure_active = false;
+		current_freq_hz = 0;
+	}
+	return false;
 }
 
 /* Znajdź pierwszy niepusty bin w obrębie pasma (indeks band_bins_t). */
-static int band_first_stored_bin(uint8_t band_table_idx)
-{
-    if (band_table_idx >= BAND_BINS_N) return -1;
-    const band_bins_t *b = &BAND_BINS[band_table_idx];
-    for (uint16_t k = 0; k < b->count; k++) {
-        atu_point_t p;
-        if (eeprom_bin_read(b->base + k, 0, &p)) return b->base + k;
-    }
-    return -1;
+static int band_first_stored_bin(uint8_t band_table_idx) {
+	if (band_table_idx >= BAND_BINS_N)
+		return -1;
+	const band_bins_t *b = &BAND_BINS[band_table_idx];
+	for (uint16_t k = 0; k < b->count; k++) {
+		atu_point_t p;
+		if (eeprom_bin_read(b->base + k, 0, &p))
+			return b->base + k;
+	}
+	return -1;
 }
-void loop()
-{
-    /* --- Band Data --- */
 
-    {
+extern int __heap_start, *__brkval;
+int free_ram() {
+    int v;
+    return (int)&v - (__brkval == 0 ? (int)&__heap_start : (int)__brkval);
+}
+void loop() {
+	/* --- Band Data --- */
+
+	{
 		byte new_band = readBandDataPort();
 		if (new_band != current_band) {
 			current_band = new_band;
 
-			if (!bypass_flag) {
-				/* Priorytet: ostatnio używany bin w tym paśmie.
-				 * Fallback: pierwszy zapisany. */
-				int bin = eeprom_get_last_bin(current_band);
-				if (bin < 0) {
-					bin = band_first_stored_freq_bin(current_band);
-#ifdef DEBUG
-					if (bin >= 0) {
-						Serial.print(
-								"Band Data: brak last_bin, fallback -> bin ");
-						Serial.println(bin);
-					}
-#endif
-				}
+            band_changed_since_tx = true;
+            /* Nowe pasmo — reset cache, żeby pierwszy TX zrobił search. */
+            memset(bin_searched_bits, 0, sizeof(bin_searched_bits));
 
-				if (bin >= 0) {
-					atu_point_t p;
-					if (eeprom_bin_read((uint8_t) bin, 0, &p)) {
-						ind = p.ls;
-						cap = p.cp;
-						set_relays(p.ls, p.cp, p.config);
+			/* Nie ładujemy nic. Auto-check na TX wybierze właściwy bin
+			 * na podstawie zmierzonej częstotliwości. */
 #ifdef DEBUG
-						Serial.print("Band Data: pasmo ");
-						Serial.print(current_band);
-						Serial.print(" -> pierwszy zapisany bin ");
-						Serial.print(bin);
-						Serial.print(" (Ls=");
-						Serial.print(p.ls);
-						Serial.print(" Cp=");
-						Serial.print(p.cp);
-						Serial.print(" cfg=");
-						Serial.print(p.config);
-						Serial.println(")");
+			Serial.print("Band Data: pasmo ");
+			Serial.println(current_band);
 #endif
-					}
-				} else {
-#ifdef DEBUG
-					Serial.print("Band Data: pasmo ");
-					Serial.print(current_band);
-					Serial.println(" -> brak zapisanych binow");
-#endif
-				}
-			}
 		}
 	}
 
-    /* --- szybka pętla peak-power --- */
-    pk_pwr_cnt  = PK_PWR_LOOPS;
-    forward_max = 0;
-    while (pk_pwr_cnt > 0) {
-        forward = analogRead(FWD_PIN);
-        if (forward > forward_max) forward_max = forward;
-        pk_pwr_cnt--;
-    }
+	/* --- szybka pętla peak-power --- */
+	pk_pwr_cnt = PK_PWR_LOOPS;
+	forward_max = 0;
+	while (pk_pwr_cnt > 0) {
+		forward = analogRead(FWD_PIN);
+		if (forward > forward_max)
+			forward_max = forward;
+		pk_pwr_cnt--;
+	}
 
 #ifdef DEBUG
-    static unsigned long last_dbg = 0;
-    if (millis() - last_dbg > 500) {
-        last_dbg = millis();
-        Serial.print("ADC: fwd_raw=");
-        Serial.print(analogRead(FWD_PIN));
-        Serial.print(" rev_raw=");
-        Serial.println(analogRead(REF_PIN));
-    }
+	static unsigned long last_dbg = 0;
+	if (millis() - last_dbg > 500) {
+		last_dbg = millis();
+		Serial.print("ADC: fwd_raw=");
+		Serial.print(analogRead(FWD_PIN));
+		Serial.print(" rev_raw=");
+		Serial.println(analogRead(REF_PIN));
+	}
 #endif
 
-    long czas = millis();
+	long czas = millis();
 
-    if (czas - czas_22ms > CZAS_22MS) {
-        t22ms_flag = true;
-        czas_22ms  = czas;
+	if (czas - czas_22ms > CZAS_22MS) {
+		t22ms_flag = true;
+		czas_22ms = czas;
 
-        uint16_t f = readADC_Filtered(FWD_PIN);
-        uint16_t r = readADC_Filtered(REF_PIN);
-        adc_fwd = f;
-        adc_rev = r;
-        int16_t rl_rc = read_rl(f, r, &rl_db, &swr);
-        bool has_rf = (rl_rc == 0) && (swr < 99.0f);
-        update_leds(swr, has_rf);
+		uint16_t f = readADC_Filtered(FWD_PIN);
+		uint16_t r = readADC_Filtered(REF_PIN);
+		adc_fwd = f;
+		adc_rev = r;
+		int16_t rl_rc = read_rl(f, r, &rl_db, &swr);
+		bool has_rf = (rl_rc == 0) && (swr < 99.0f);
+		update_leds(swr, has_rf);
 
-        /* Pomiar częstotliwości — poza strojeniem. */
-        if (!tune_flag) {
-            if (freq_update()) freq_fresh = true;
-        }
+		/* Pomiar częstotliwości — poza strojeniem. */
+		if (!tune_flag) {
+			if (freq_update())
+				freq_fresh = true;
+		}
 
-        /* --- Detekcja start/stop nadawania (niski próg) --- */
-        float p_now = measure_power_w();
-        bool  tx_now = (p_now >= TX_DETECT_MIN_W);
+		/* --- Detekcja start/stop nadawania --- */
+		float p_now = measure_power_w();
+		bool tx_now = (p_now >= TX_DETECT_MIN_W);
 
         if (tx_now && !tx_active) {
-            /* Start nadawania — wymuś świeży pomiar freq przed auto-load. */
             auto_load_done    = false;
             freq_fresh        = false;
             need_tune_warning = false;
+            tx_start_ms       = millis();
+
+            /* TUNE_REQUEST tylko jeśli istnieje uzasadnione ryzyko:
+             * zmiana pasma (przekaźniki w niepewnym stanie) albo
+             * poprzedni TX zakończył się złym SWR. */
+            bool need_protect = band_changed_since_tx || !last_swr_good;
+            if (need_protect) {
+                tune_request(true);
 #ifdef DEBUG
-            Serial.println("TX start");
+                Serial.println("TX start (TUNE_REQUEST ON, ochrona)");
 #endif
+            } else {
+#ifdef DEBUG
+                Serial.println("TX start (TUNE_REQUEST OFF, SWR zaufany)");
+#endif
+            }
         }
+
         if (!tx_now && tx_active) {
             auto_load_done    = false;
             freq_fresh        = false;
             need_tune_warning = false;
+            band_changed_since_tx = false;
+
+            /* Koniec TX — zdejmij tłumik (jeśli nie trwa TUNE). */
+            if (!tune_flag) tune_request(false);
+
 #ifdef DEBUG
             Serial.println("TX stop");
 #endif
         }
-        tx_active = tx_now;
+
+		tx_active = tx_now;
+
         /* --- Sterowanie podświetleniem LCD ---
-         * Podświetlenie włączone gdy:
-         *   - trwa strojenie (tune_flag), albo
-         *   - trwa nadawanie (tx_active, > 0,5 W), albo
-         *   - widoczny komunikat "Strojenie!", albo
+         * Podświetlenie włączone, gdy:
+         *   - trwa strojenie (tune_flag),
+         *   - trwa nadawanie (tx_active, > 0,5 W),
+         *   - widoczny komunikat "Strojenie!" (need_tune_warning),
          *   - nie minęło LCD_BACKLIGHT_TIMEOUT_MS od ostatniej aktywności. */
         {
             bool activity = tune_flag || tx_active || need_tune_warning;
@@ -832,332 +959,412 @@ void loop()
             }
         }
 
-        /* --- Auto-load binu — tylko po świeżym pomiarze freq --- */
+		/* --- Auto-detekcja anteny po TX start ---
+		 * Czekamy na świeży pomiar freq i stabilizację ADC (80 ms), potem:
+		 *   - dobry SWR  → nic (używamy zapamiętanego banku)
+		 *   - zły SWR    → testujemy wszystkie banki (jak TUNE), zapamiętujemy
+		 *                  zwycięzcę w last_bank_per_bin
+		 *   - brak dobrego banku → ostrzeżenie "Strojenie!" */
         if (tx_active && !auto_load_done && freq_fresh
-            && !tune_flag && !bypass_flag && current_freq_hz > 0) {
+            && !tune_flag && !bypass_flag && current_freq_hz > 0
+            && (millis() - tx_start_ms) >= AUTO_SWR_CHECK_DELAY_MS) {
 
             int bin = freq_to_bin(current_freq_hz);
 #ifdef DEBUG
-            Serial.print("Auto-load: freq="); Serial.print(current_freq_hz);
-            Serial.print(" bin=");           Serial.println(bin);
+            Serial.print("Auto-check: freq="); Serial.print(current_freq_hz);
+            Serial.print(" bin=");             Serial.print(bin);
+            Serial.print(" swr=");             Serial.print(swr, 2);
+            Serial.print(" searched_ok=");
+            Serial.println((bin >= 0) ? get_searched(bin) : 0);
 #endif
 
-            if (bin >= 0 && auto_load_bin(bin)) {
-                /* OK — albo załadowano, albo już było ustawione. */
-            } else {
+            if (bin < 0) {
+                /* Poza binami — nie ma gdzie szukać. */
                 need_tune_warning = true;
+                last_swr_good     = false;
+            }
+            else if (swr < AUTO_SWR_SEARCH_THRESHOLD) {
+                /* SWR < 1.5 — wystarczająco dobry, nie szukamy. */
 #ifdef DEBUG
-                Serial.println("Auto-load: bin pusty/poza binami -> strojenie wymagane");
+                Serial.println("Auto-check: SWR < 1.5, TUNE_REQUEST OFF");
 #endif
+                last_swr_good         = true;
+                tune_request(false);
+                need_tune_warning     = false;
+                set_searched(bin);
+            }
+            else if (get_searched(bin)) {
+                /* Już szukaliśmy ten bin — nie powtarzamy. */
+                if (swr < AUTO_SWR_PROTECT_THRESHOLD) {
+                    /* 1.5–3.0: akceptujemy, PA safe. */
+#ifdef DEBUG
+                    Serial.println("Auto-check: SWR 1.5-3.0, juz szukane, TUNE_REQUEST OFF");
+#endif
+                    last_swr_good     = true;
+                    tune_request(false);
+                    need_tune_warning = false;
+                } else {
+                    /* ≥ 3.0 mimo szukania: ostrzeżenie + ochrona. */
+#ifdef DEBUG
+                    Serial.println("Auto-check: SWR >= 3.0, juz szukane, TUNE_REQUEST ON");
+#endif
+                    last_swr_good     = false;
+                    tune_request(true);
+                    need_tune_warning = true;
+                }
+            }
+            else {
+                /* Pierwszy raz w tym binie — szukamy banku. */
+#ifdef DEBUG
+                Serial.println("Auto-check: szukam banku (pierwszy raz dla tego binu)");
+#endif
+                tune_request(true);
+                atu_point_t stored;
+                float applied_swr = 99.9f;
+                bool ok = try_stored_banks(bin, &stored, &applied_swr);
+                set_searched(bin);
+
+                if (ok && applied_swr < AUTO_SWR_PROTECT_THRESHOLD) {
+#ifdef DEBUG
+                    Serial.print("Auto-check: bank SWR=");
+                    Serial.print(applied_swr, 2);
+                    Serial.println(", TUNE_REQUEST OFF");
+#endif
+                    last_swr_good     = true;
+                    tune_request(false);
+                    need_tune_warning = false;
+                } else {
+#ifdef DEBUG
+                    Serial.print("Auto-check: brak dobrego banku (SWR=");
+                    Serial.print(applied_swr, 2);
+                    Serial.println("), TUNE_REQUEST ON");
+#endif
+                    last_swr_good     = false;
+                    tune_request(true);
+                    need_tune_warning = true;
+                }
             }
             auto_load_done = true;
         }
 
-        /* --- TUNE_REQUEST a BYPASS: nigdy nie aktywny w BYPASS --- */
-        if (bypass_flag) {
-            tune_request(false);
-        }
 
-    }
 
-    if (czas - czas_250ms > CZAS_250MS) {
-        t250ms_flag = true;
-        czas_250ms  = czas;
-    }
+	}
 
-    if (t22ms_flag)
-    {
+	/* --- TUNE_REQUEST a BYPASS: nigdy nie aktywny w BYPASS --- */
+	if (bypass_flag) {
+		tune_request(false);
+	}
 
-        if (tune_flag) {
-            byte tune_band = current_band;
-            int  freq_bin  = freq_to_bin(current_freq_hz);
-            int  band_bin  = band_to_bin(current_band);
-            int  used_bin  = -1;
 
-            atu_point_t stored;
-            bool from_bank = false;
 
-            /* TUNE_REQUEST aktywny przez cały czas strojenia — chroni
-             * przekaźniki i obniża moc widzianą przez PA. */
-            tune_request(true);
+if (czas - czas_250ms > CZAS_250MS) {
+	t250ms_flag = true;
+	czas_250ms = czas;
+}
 
-            /* 1) Preferuj bin częstotliwościowy. */
-            if (!force_tune_flag && freq_bin >= 0
-                && try_stored_banks(freq_bin, &stored)) {
+if (t22ms_flag) {
+
+    if (tune_flag) {
+        byte tune_band = current_band;
+        int  freq_bin  = freq_to_bin(current_freq_hz);
+        int  band_bin  = band_to_bin(current_band);
+        int  used_bin  = -1;
+
+        atu_point_t stored;
+        bool from_bank = false;
+
+        /* TUNE_REQUEST aktywny przez cały czas strojenia. */
+        tune_request(true);
+
+        /* 1) bin częstotliwościowy */
+        if (!force_tune_flag && freq_bin >= 0) {
+            float stored_swr = 99.9f;
+            if (try_stored_banks(freq_bin, &stored, &stored_swr)
+                && stored_swr <= ATU_BANK_ACCEPT_SWR) {
                 from_bank = true;
                 used_bin  = freq_bin;
             }
-            /* 2) Fallback: bin per Band Data. */
-            else if (!force_tune_flag && band_bin >= 0
-                     && try_stored_banks(band_bin, &stored)) {
+        }
+        /* 2) fallback: band bin */
+        if (!from_bank && !force_tune_flag && band_bin >= 0) {
+            float stored_swr = 99.9f;
+            if (try_stored_banks(band_bin, &stored, &stored_swr)
+                && stored_swr <= ATU_BANK_ACCEPT_SWR) {
                 from_bank = true;
                 used_bin  = band_bin;
             }
-
-            if (from_bank) {
-#ifdef DEBUG
-                Serial.print("Zastosowano bank z binu ");
-                Serial.print(used_bin);
-                Serial.print(": Ls=");  Serial.print(stored.ls);
-                Serial.print(" Cp=");   Serial.print(stored.cp);
-                Serial.print(" cfg=");  Serial.println(stored.config);
-#endif
-                tune_flag = false;
-            } else {
-                /* Pełne strojenie. */
-                ind = 0;
-                cap = 0;
-                set_relays(0, 0, CONFIG_LSCP);
-
-                atu_result_t tres = atu_tune(&atu_band_params, &hw);
-
-                if (tres.status == ATU_OK) {
-                    ind = tres.best.ls;
-                    cap = tres.best.cp;
-
-                    int save_bin = (freq_bin >= 0) ? freq_bin : band_bin;
-                    if (save_bin >= 0) {
-                        eeprom_save_bin(save_bin, &tres.best);
-                        eeprom_set_last_bin(tune_band, save_bin);
-#ifdef DEBUG
-                        Serial.print("Zapis do binu "); Serial.println(save_bin);
-#endif
-                    }
-                }
-                tune_flag = false;
-
-                /* Po strojeniu — bank jest już zapisany, nie ostrzegaj. */
-                auto_load_done    = true;
-                need_tune_warning = false;
-            }
-
-            tune_request(false);
-            force_tune_flag = false;
-        } else if (!bypass_flag) {
-            update_rel();
         }
 
-    	/* --- BYPASS: przełączanie stanu (tylko poza strojeniem) --- */
-        bypass_b.update();
-        if (bypass_b.fell() && !tune_flag) {
-            bypass_flag = !bypass_flag;
-            if (bypass_flag) {
-                /* Zapamiętaj stan, potem wyłącz przekaźniki.
-                 * ind=cap=0 dla poprawnego wyświetlania na LCD
-                 * (fizyczne przekaźniki są OFF). */
-                bypass_saved_band = current_band;
-                bypass_saved_ind  = ind;
-                bypass_saved_cap  = cap;
-                bypass_saved_sw   = SW;
-                set_relays_bypass();
-                ind = 0;
-                cap = 0;
-            } else {
-                /* Wyjście z BYPASS.
-                 * - jeśli pasmo się nie zmieniło: przywróć zapamiętany stan
-                 * - jeśli pasmo się zmieniło: załaduj bank 0 z EEPROM dla
-                 *   NOWEGO pasma (stary zapis dotyczył innego pasma) */
-                if (current_band == bypass_saved_band) {
-                    ind = bypass_saved_ind;
-                    cap = bypass_saved_cap;
-                    SW  = 0xFF;
-                    set_relays(ind, cap, bypass_saved_sw);
-                } else {
-                	int band_bin = band_to_bin(current_band);
-                	                    atu_point_t p;
-                	                    if (band_bin >= 0 && eeprom_bin_read(band_bin, 0, &p)) {
-                	                        ind = p.ls;
-                	                        cap = p.cp;
-                	                        SW  = 0xFF;
-                	                        set_relays(ind, cap, p.config);
-
+        if (from_bank) {
 #ifdef DEBUG
-                        Serial.println("BYPASS off po zmianie pasma: zaladowano bank 0");
+            Serial.print("Zastosowano bank z binu ");
+            Serial.print(used_bin);
+            Serial.print(": Ls=");  Serial.print(stored.ls);
+            Serial.print(" Cp=");   Serial.print(stored.cp);
+            Serial.print(" cfg=");  Serial.println(stored.config);
 #endif
-                    } else {
-                        /* Brak wpisu — pozostaw wyłączone */
-                        ind = 0; cap = 0; SW = 0xFF;
-                        set_relays(0, 0, CONFIG_LSCP);   // było: set_relays(0, 0, 0);
-                    }
-                }
-            }
-        }
-
-        /* --- Przełączanie trybu wyświetlania (tylko poza strojeniem) --- */
-        mode_b.update();
-        if (mode_b.fell() && !tune_flag) {
-            display_mode = (display_mode == 0) ? 1 : 0;
-#ifdef DEBUG
-            Serial.print("Display mode: ");
-            Serial.println(display_mode);
-#endif
-        }
-
-        /* --- TUNE: start tylko gdy nie stroimy i nie jesteśmy w BYPASS --- */
-        tune_b.update();
-
-        /* ---- Detekcja krótkiego / długiego wciśnięcia TUNE ----
-         * Krótkie (< 1 s) → normalne (banki + ewentualne strojenie).
-         * Długie (>= 1 s) → wymuś pełne strojenie (pomiń banki).
-         * Start dopiero przy zwolnieniu (dla krótkiego) lub po
-         * przekroczeniu progu 1 s (dla długiego). */
-        if (tune_b.fell()) {
-            tune_press_start_ms   = millis();
-            tune_long_press_fired = false;
-        }
-
-        if (tune_b.read() == LOW) {
-            if (tune_press_start_ms != 0 && !tune_long_press_fired) {
-                unsigned long held = millis() - tune_press_start_ms;
-                if (held >= TUNE_LONGPRESS_MS) {
-                    tune_long_press_fired = true;
-                    if (!tune_flag && !bypass_flag) {
-                        force_tune_flag = true;
-                        tune_flag       = true;
-                        tune_abort_flag = false;   /* <-- dodane */
-                    }
-                }
-            }
+            /* Bank znaleziony z SWR ≤ ATU_BANK_ACCEPT_SWR (1.5) — zaufany. */
+            last_swr_good = true;
+            if (used_bin >= 0 && used_bin < TOTAL_BINS)
+                set_searched(used_bin);
+            tune_flag = false;
         } else {
-            if (tune_press_start_ms != 0 && !tune_long_press_fired) {
-                unsigned long held = millis() - tune_press_start_ms;
-                if (held > 0 && held < TUNE_LONGPRESS_MS
-                    && !tune_flag && !bypass_flag) {
-                    tune_flag = true;
-                    tune_abort_flag = false;       /* <-- dodane */
-                }
-            }
-            tune_press_start_ms   = 0;
-            tune_long_press_fired = false;
+            /* Pełne strojenie. */
+            ind = 0;
+            cap = 0;
+            set_relays(0, 0, CONFIG_LSCP);
+
+            atu_result_t tres = atu_tune(&atu_band_params, &hw);
+
+			if (tres.status == ATU_OK) {
+				ind = tres.best.ls;
+				cap = tres.best.cp;
+
+				int save_bin = (freq_bin >= 0) ? freq_bin : band_bin;
+				if (save_bin >= 0) {
+					eeprom_save_bin(save_bin, &tres.best);
+					eeprom_set_last_bin(tune_band, save_bin);
+					set_searched(save_bin); /* TUNE zrobił search */
+				}
+				last_swr_good = (tres.best.rl >= 600);
+			} else {
+				last_swr_good = false;
+			}
+
+
+            tune_flag = false;
+            auto_load_done    = true;
+            need_tune_warning = false;
         }
 
-        t22ms_flag = false;
+        tune_request(false);
+        force_tune_flag = false;
+    } else if (!bypass_flag) {
+        update_rel();
+    }
 
-    }
-    if (t250ms_flag) {
-        show_pwr();
-        t250ms_flag = false;
-    }
+	/* --- BYPASS: przełączanie stanu (tylko poza strojeniem) --- */
+	bypass_b.update();
+	if (bypass_b.fell() && !tune_flag) {
+		bypass_flag = !bypass_flag;
+		if (bypass_flag) {
+			/* Zapamiętaj stan, potem wyłącz przekaźniki.
+			 * ind=cap=0 dla poprawnego wyświetlania na LCD
+			 * (fizyczne przekaźniki są OFF). */
+			bypass_saved_band = current_band;
+			bypass_saved_ind = ind;
+			bypass_saved_cap = cap;
+			bypass_saved_sw = SW;
+			set_relays_bypass();
+			ind = 0;
+			cap = 0;
+		} else {
+			/* Wyjście z BYPASS.
+			 * - jeśli pasmo się nie zmieniło: przywróć zapamiętany stan
+			 * - jeśli pasmo się zmieniło: załaduj bank 0 z EEPROM dla
+			 *   NOWEGO pasma (stary zapis dotyczył innego pasma) */
+			if (current_band == bypass_saved_band) {
+				ind = bypass_saved_ind;
+				cap = bypass_saved_cap;
+				SW = 0xFF;
+				set_relays(ind, cap, bypass_saved_sw);
+			} else {
+				int band_bin = band_to_bin(current_band);
+				atu_point_t p;
+				if (band_bin >= 0 && eeprom_bin_read(band_bin, 0, &p)) {
+					ind = p.ls;
+					cap = p.cp;
+					SW = 0xFF;
+					set_relays(ind, cap, p.config);
+
+#ifdef DEBUG
+					Serial.println(
+							"BYPASS off po zmianie pasma: zaladowano bank 0");
+#endif
+				} else {
+					/* Brak wpisu — pozostaw wyłączone */
+					ind = 0;
+					cap = 0;
+					SW = 0xFF;
+					set_relays(0, 0, CONFIG_LSCP); // było: set_relays(0, 0, 0);
+				}
+			}
+		}
+	}
+
+	/* --- Przełączanie trybu wyświetlania (tylko poza strojeniem) --- */
+	mode_b.update();
+	if (mode_b.fell() && !tune_flag) {
+		display_mode = (display_mode == 0) ? 1 : 0;
+#ifdef DEBUG
+		Serial.print("Display mode: ");
+		Serial.println(display_mode);
+#endif
+	}
+
+	/* --- TUNE: start tylko gdy nie stroimy i nie jesteśmy w BYPASS --- */
+	tune_b.update();
+
+	/* ---- Detekcja krótkiego / długiego wciśnięcia TUNE ----
+	 * Krótkie (< 1 s) → normalne (banki + ewentualne strojenie).
+	 * Długie (>= 1 s) → wymuś pełne strojenie (pomiń banki).
+	 * Start dopiero przy zwolnieniu (dla krótkiego) lub po
+	 * przekroczeniu progu 1 s (dla długiego). */
+	if (tune_b.fell()) {
+		tune_press_start_ms = millis();
+		tune_long_press_fired = false;
+	}
+
+	if (tune_b.read() == LOW) {
+		if (tune_press_start_ms != 0 && !tune_long_press_fired) {
+			unsigned long held = millis() - tune_press_start_ms;
+			if (held >= TUNE_LONGPRESS_MS) {
+				tune_long_press_fired = true;
+				if (!tune_flag && !bypass_flag) {
+					force_tune_flag = true;
+					tune_flag = true;
+					tune_abort_flag = false; /* <-- dodane */
+				}
+			}
+		}
+	} else {
+		if (tune_press_start_ms != 0 && !tune_long_press_fired) {
+			unsigned long held = millis() - tune_press_start_ms;
+			if (held > 0 && held < TUNE_LONGPRESS_MS && !tune_flag
+					&& !bypass_flag) {
+				tune_flag = true;
+				tune_abort_flag = false; /* <-- dodane */
+			}
+		}
+		tune_press_start_ms = 0;
+		tune_long_press_fired = false;
+	}
+
+	t22ms_flag = false;
+
+}
+if (t250ms_flag) {
+	show_pwr();
+	t250ms_flag = false;
+	Serial.print("Free RAM: "); Serial.println(free_ram());
+}
 }
 
 /* =========================================================================
  *  UI
  * ========================================================================= */
 
-void set_sw(byte SW_in)
-{
-    if (SW_in == SW) return;
+void set_sw(byte SW_in) {
+if (SW_in == SW)
+	return;
 #ifdef DEBUG
-    Serial.print("SW: "); Serial.println(SW_in);
+Serial.print("SW: ");
+Serial.println(SW_in);
 #endif
-    digitalWrite(SW_PIN, SW_in);
-    SW = SW_in;
+digitalWrite(SW_PIN, SW_in);
+SW = SW_in;
 }
 /* Wszystkie przekaźniki wyłączone — sygnał idzie prosto z wejścia na
  * wyjście, bez elementów L ani C. Używane do pomiaru rzeczywistego
  * obciążenia anteny (bez ATU). */
-void set_relays_bypass(void)
-{
-    mcp_l.writeGPIO(0x00);
-    mcp_c.writeGPIO(0x00);
-    SW = 0xFF;             /* wymuś, że set_sw() faktycznie przełączy pin */
-    set_sw(0);
+void set_relays_bypass(void) {
+mcp_l.writeGPIO(0x00);
+mcp_c.writeGPIO(0x00);
+SW = 0xFF; /* wymuś, że set_sw() faktycznie przełączy pin */
+set_sw(0);
 #ifdef DEBUG
-    Serial.println("BYPASS: wszystkie przekaźniki OFF");
+Serial.println("BYPASS: wszystkie przekaźniki OFF");
 #endif
 }
 
-void update_rel(void)
-{
-    set_relays(ind, cap, SW);
+void update_rel(void) {
+set_relays(ind, cap, SW);
 }
 
-void update_LCD(void) { /* ToDo */ }
+void update_LCD(void) { /* ToDo */
+}
 
 /* Sumuj pojemność z aktualnie załączonych bitów (Cap1..Cap8). */
-static uint16_t compute_cp_pf(uint8_t bits)
-{
-    uint16_t total = 0;
-    for (uint8_t i = 0; i < 8; i++) {
-        if (bits & (1u << i)) total += CAP_PF[i];
-    }
-    return total;
+static uint16_t compute_cp_pf(uint8_t bits) {
+uint16_t total = 0;
+for (uint8_t i = 0; i < 8; i++) {
+	if (bits & (1u << i))
+		total += CAP_PF[i];
+}
+return total;
 }
 
 /* Sumuj indukcyjność z aktualnie załączonych bitów (Ind1..Ind7). */
-static uint16_t compute_ls_nh(uint8_t bits)
-{
-    uint16_t total = 0;
-    for (uint8_t i = 0; i < 7; i++) {
-        if (bits & (1u << i)) total += IND_NH[i];
-    }
-    return total;
+static uint16_t compute_ls_nh(uint8_t bits) {
+uint16_t total = 0;
+for (uint8_t i = 0; i < 7; i++) {
+	if (bits & (1u << i))
+		total += IND_NH[i];
+}
+return total;
 }
 
 /* Wypisz pojemność jako 6-znakowe pole: "3570pF", " 240pF", "  10pF". */
-static void print_cp_pf(uint16_t pf)
-{
-    char buf[8];
-    uint8_t n = 0;
-    if (pf >= 1000) {
-        buf[n++] = '0' + (pf / 1000) % 10;
-        buf[n++] = '0' + (pf / 100) % 10;
-        buf[n++] = '0' + (pf / 10) % 10;
-        buf[n++] = '0' + pf % 10;
-    } else if (pf >= 100) {
-        buf[n++] = ' ';
-        buf[n++] = '0' + (pf / 100) % 10;
-        buf[n++] = '0' + (pf / 10) % 10;
-        buf[n++] = '0' + pf % 10;
-    } else if (pf >= 10) {
-        buf[n++] = ' ';
-        buf[n++] = ' ';
-        buf[n++] = '0' + (pf / 10) % 10;
-        buf[n++] = '0' + pf % 10;
-    } else {
-        buf[n++] = ' ';
-        buf[n++] = ' ';
-        buf[n++] = ' ';
-        buf[n++] = '0' + pf;
-    }
-    buf[n++] = 'p';
-    buf[n++] = 'F';
-    buf[n] = '\0';
-    lcd.print(buf);
+static void print_cp_pf(uint16_t pf) {
+char buf[8];
+uint8_t n = 0;
+if (pf >= 1000) {
+	buf[n++] = '0' + (pf / 1000) % 10;
+	buf[n++] = '0' + (pf / 100) % 10;
+	buf[n++] = '0' + (pf / 10) % 10;
+	buf[n++] = '0' + pf % 10;
+} else if (pf >= 100) {
+	buf[n++] = ' ';
+	buf[n++] = '0' + (pf / 100) % 10;
+	buf[n++] = '0' + (pf / 10) % 10;
+	buf[n++] = '0' + pf % 10;
+} else if (pf >= 10) {
+	buf[n++] = ' ';
+	buf[n++] = ' ';
+	buf[n++] = '0' + (pf / 10) % 10;
+	buf[n++] = '0' + pf % 10;
+} else {
+	buf[n++] = ' ';
+	buf[n++] = ' ';
+	buf[n++] = ' ';
+	buf[n++] = '0' + pf;
+}
+buf[n++] = 'p';
+buf[n++] = 'F';
+buf[n] = '\0';
+lcd.print(buf);
 }
 
 /* Wypisz indukcyjność jako 6-znakowe pole: "8.42uH", "0.05uH". */
-static void print_ls_uh(uint16_t nh)
-{
-    uint16_t whole = nh / 1000;
-    uint16_t frac  = (nh % 1000) / 10;   /* dwie cyfry po przecinku */
-    char buf[10];
-    uint8_t n = 0;
-    if (whole >= 10) {
-        buf[n++] = '0' + (whole / 10);
-    }
-    buf[n++] = '0' + (whole % 10);
-    buf[n++] = '.';
-    buf[n++] = '0' + (frac / 10);
-    buf[n++] = '0' + (frac % 10);
-    buf[n++] = 'u';
-    buf[n++] = 'H';
-    buf[n] = '\0';
-    lcd.print(buf);
+static void print_ls_uh(uint16_t nh) {
+uint16_t whole = nh / 1000;
+uint16_t frac = (nh % 1000) / 10; /* dwie cyfry po przecinku */
+char buf[10];
+uint8_t n = 0;
+if (whole >= 10) {
+	buf[n++] = '0' + (whole / 10);
+}
+buf[n++] = '0' + (whole % 10);
+buf[n++] = '.';
+buf[n++] = '0' + (frac / 10);
+buf[n++] = '0' + (frac % 10);
+buf[n++] = 'u';
+buf[n++] = 'H';
+buf[n] = '\0';
+lcd.print(buf);
 }
 
 /* Sterowanie TUNE_REQUEST (tłumik 6 dB w PA). */
-static inline void tune_request(bool active)
-{
-    digitalWrite(TUNE_REQUEST_PIN, active ? HIGH : LOW);
+static inline void tune_request(bool active) {
+digitalWrite(TUNE_REQUEST_PIN, active ? HIGH : LOW);
 }
 
 /* Zmierz moc wyjściową z aktualnych adc_fwd. */
-static float measure_power_w(void)
-{
-    float v_fwd  = adc_to_v_rf(adc_fwd);
-    float v_line = v_fwd * K_DIVIDER * K_MULT;
-    return (v_line * v_line) / 100.0f;
+static float measure_power_w(void) {
+float v_fwd = adc_to_v_rf(adc_fwd);
+float v_line = v_fwd * K_DIVIDER * K_MULT;
+return (v_line * v_line) / 100.0f;
 }
 
 /* Załaduj ustawienia z banku 0 danego binu.
@@ -1165,59 +1372,27 @@ static float measure_power_w(void)
  * Jeśli takie same — nic nie rób.
  * Zwraca true, gdy bank 0 istnieje (załadowano lub już było OK),
  *        false, gdy bin pusty. */
-static bool auto_load_bin(int bin)
-{
-    if (bin < 0) return false;
-    atu_point_t p;
-    if (!eeprom_bin_read((uint8_t)bin, 0, &p)) return false;
-
-    /* Sprawdź, czy już ustawione — żeby przekaźniki nie klikały. */
-    if (p.ls == ind && p.cp == cap && p.config == SW) {
-#ifdef DEBUG
-        Serial.println("auto_load_bin: juz ustawione, pomijam");
-#endif
-        return true;
-    }
-
-    /* Różni się — przełącz z TUNE_REQUEST. */
-#ifdef DEBUG
-    Serial.print("auto_load_bin: bin="); Serial.print(bin);
-    Serial.print(" -> Ls=");   Serial.print(p.ls);
-    Serial.print(" Cp=");      Serial.print(p.cp);
-    Serial.print(" cfg=");     Serial.println(p.config);
-#endif
-    tune_request(true);
-    set_relays(p.ls, p.cp, p.config);
-    delay(30);                         /* czas ustalenia przekaźników */
-    tune_request(false);
-
-    ind = p.ls;
-    cap = p.cp;
-    /* SW aktualizowane przez set_relays → set_sw */
-    return true;
-}
 
 /* Aktualizacja diod statusu SWR.
  *   swr_val   — aktualny SWR (99.9 gdy brak sygnału)
  *   has_rf    — czy jest wystarczający sygnał do wiarygodnego pomiaru
  * Diody aktywne w stanie niskim (anody do +5V). */
-static void update_leds(float swr_val, bool has_rf)
-{
-    if (!has_rf) {
-        digitalWrite(GREEN_LED_PIN, HIGH);   /* OFF */
-        digitalWrite(RED_LED_PIN,   HIGH);   /* OFF */
-        return;
-    }
-    if (swr_val < 1.5f) {
-        digitalWrite(GREEN_LED_PIN, LOW);    /* ON  */
-        digitalWrite(RED_LED_PIN,   HIGH);   /* OFF */
-    } else if (swr_val <= 3.0f) {
-        digitalWrite(GREEN_LED_PIN, LOW);    /* ON  */
-        digitalWrite(RED_LED_PIN,   LOW);    /* ON  */
-    } else {
-        digitalWrite(GREEN_LED_PIN, HIGH);   /* OFF */
-        digitalWrite(RED_LED_PIN,   LOW);    /* ON  */
-    }
+static void update_leds(float swr_val, bool has_rf) {
+if (!has_rf) {
+	digitalWrite(GREEN_LED_PIN, HIGH); /* OFF */
+	digitalWrite(RED_LED_PIN, HIGH); /* OFF */
+	return;
+}
+if (swr_val < 1.5f) {
+	digitalWrite(GREEN_LED_PIN, LOW); /* ON  */
+	digitalWrite(RED_LED_PIN, HIGH); /* OFF */
+} else if (swr_val <= 3.0f) {
+	digitalWrite(GREEN_LED_PIN, LOW); /* ON  */
+	digitalWrite(RED_LED_PIN, LOW); /* ON  */
+} else {
+	digitalWrite(GREEN_LED_PIN, HIGH); /* OFF */
+	digitalWrite(RED_LED_PIN, LOW); /* ON  */
+}
 }
 
 /* Wypisz częstotliwość jako MHz z 3 miejscami po przecinku — 6 znaków,
@@ -1227,166 +1402,214 @@ static void update_leds(float swr_val, bool has_rf)
  *   "  --- "  (brak pomiaru)
  */
 static void print_freq_mhz(uint32_t hz) {
-	char buf[7];
+char buf[7];
 
-	if (hz == 0) {
-		lcd.print("  --- ");
-		return;
-	}
-
-	uint32_t khz = (hz + 500) / 1000; /* zaokrąglenie do kHz */
-	uint32_t whole = khz / 1000;
-	uint32_t frac = khz % 1000;
-
-	if (whole >= 10) {
-		/* 2 cyfry MHz: "14.xxx" */
-		buf[0] = '0' + (whole / 10) % 10;
-		buf[1] = '0' + whole % 10;
-	} else {
-		/* 1 cyfra MHz: " 3.xxx" */
-		buf[0] = ' ';
-		buf[1] = '0' + whole;
-	}
-	buf[2] = '.';
-	buf[3] = '0' + (frac / 100) % 10;
-	buf[4] = '0' + (frac / 10) % 10;
-	buf[5] = '0' + frac % 10;
-	buf[6] = '\0';
-
-	lcd.print(buf); /* 6 znaków — mieści się w kolumnach 10..15 */
+if (hz == 0) {
+	lcd.print("  --- ");
+	return;
 }
 
-void show_pwr(void)
-{
-    /* Komunikat "Strojenie!" ma priorytet nad normalnym PWR. */
-    if (need_tune_warning) {
-        lcd.setCursor(0, 0);
-        lcd.print("Strojenie!      ");
-    } else {
-        float p_w = measure_power_w();
-        lcd.setCursor(0, 0);
-        lcd.print("PWR=");
-        if (p_w >= 100.0f)     lcd.print((int)p_w);
-        else if (p_w >= 10.0f) lcd.print(p_w, 1);
-        else                   lcd.print(p_w, 2);
-        lcd.print("W");
-        lcd.print(bypass_flag ? "_" : " ");
-        lcd.print(' ');
-        if (display_mode == 0) {
-            uint16_t cp_pf = compute_cp_pf(cap);
-            uint16_t ls_nh = compute_ls_nh(ind);
-            if (SW == CONFIG_LSCP) print_ls_uh(ls_nh);
-            else                   print_cp_pf(cp_pf);
-        } else {
-            print_freq_mhz(current_freq_hz);
-        }
-    }
+uint32_t khz = (hz + 500) / 1000; /* zaokrąglenie do kHz */
+uint32_t whole = khz / 1000;
+uint32_t frac = khz % 1000;
 
-    /* Dolna linia — SWR + (L/C lub bin), bez zmian względem need_tune_warning. */
-    float swr_val = swr;
-    if (swr_val < 1.0f)  swr_val = 1.0f;
-    if (swr_val > 99.9f) swr_val = 99.9f;
+if (whole >= 10) {
+	/* 2 cyfry MHz: "14.xxx" */
+	buf[0] = '0' + (whole / 10) % 10;
+	buf[1] = '0' + whole % 10;
+} else {
+	/* 1 cyfra MHz: " 3.xxx" */
+	buf[0] = ' ';
+	buf[1] = '0' + whole;
+}
+buf[2] = '.';
+buf[3] = '0' + (frac / 100) % 10;
+buf[4] = '0' + (frac / 10) % 10;
+buf[5] = '0' + frac % 10;
+buf[6] = '\0';
 
-    lcd.setCursor(0, 1);
-    lcd.print("SWR=");
-    if (swr_val >= 10.0f) {
-        int s10 = (int)(swr_val * 10.0f + 0.5f);
-        lcd.print((char)('0' + (s10 / 100) % 10));
-        lcd.print((char)('0' + (s10 / 10) % 10));
-        lcd.print('.');
-        lcd.print((char)('0' + s10 % 10));
-    } else {
-        int s100 = (int)(swr_val * 100.0f + 0.5f);
-        lcd.print((char)('0' + (s100 / 100) % 10));
-        lcd.print('.');
-        lcd.print((char)('0' + (s100 / 10) % 10));
-        lcd.print((char)('0' + s100 % 10));
-    }
-    lcd.print("  ");
+lcd.print(buf); /* 6 znaków — mieści się w kolumnach 10..15 */
+}
 
-    if (display_mode == 0) {
-        uint16_t cp_pf = compute_cp_pf(cap);
-        uint16_t ls_nh = compute_ls_nh(ind);
-        if (SW == CONFIG_LSCP) print_cp_pf(cp_pf);
-        else                   print_ls_uh(ls_nh);
-    } else {
-        int bin = freq_to_bin(current_freq_hz);
-        if (bin < 0) {
-            lcd.print("      ");
-        } else if (bin < 10) {
-            lcd.print("   #");  lcd.print(bin);
-        } else if (bin < 100) {
-            lcd.print("  #");   lcd.print(bin);
-        } else {
-            lcd.print(" #");    lcd.print(bin);
-        }
-    }
+void show_pwr(void) {
+/* Komunikat "Strojenie!" ma priorytet nad normalnym PWR. */
+if (need_tune_warning) {
+	lcd.setCursor(0, 0);
+	lcd.print("Strojenie!      ");
+} else {
+	float p_w = measure_power_w();
+	lcd.setCursor(0, 0);
+	lcd.print("PWR=");
+	if (p_w >= 100.0f)
+		lcd.print((int) p_w);
+	else if (p_w >= 10.0f)
+		lcd.print(p_w, 1);
+	else
+		lcd.print(p_w, 2);
+	lcd.print("W");
+	lcd.print(bypass_flag ? "_" : " ");
+	lcd.print(' ');
+	if (display_mode == 0) {
+		uint16_t cp_pf = compute_cp_pf(cap);
+		uint16_t ls_nh = compute_ls_nh(ind);
+		if (SW == CONFIG_LSCP)
+			print_ls_uh(ls_nh);
+		else
+			print_cp_pf(cp_pf);
+	} else {
+		print_freq_mhz(current_freq_hz);
+	}
+}
+
+/* Dolna linia — SWR + (L/C lub bin), bez zmian względem need_tune_warning. */
+float swr_val = swr;
+if (swr_val < 1.0f)
+	swr_val = 1.0f;
+if (swr_val > 99.9f)
+	swr_val = 99.9f;
+
+lcd.setCursor(0, 1);
+lcd.print("SWR=");
+if (swr_val >= 10.0f) {
+	int s10 = (int) (swr_val * 10.0f + 0.5f);
+	lcd.print((char) ('0' + (s10 / 100) % 10));
+	lcd.print((char) ('0' + (s10 / 10) % 10));
+	lcd.print('.');
+	lcd.print((char) ('0' + s10 % 10));
+} else {
+	int s100 = (int) (swr_val * 100.0f + 0.5f);
+	lcd.print((char) ('0' + (s100 / 100) % 10));
+	lcd.print('.');
+	lcd.print((char) ('0' + (s100 / 10) % 10));
+	lcd.print((char) ('0' + s100 % 10));
+}
+lcd.print("  ");
+
+if (display_mode == 0) {
+	uint16_t cp_pf = compute_cp_pf(cap);
+	uint16_t ls_nh = compute_ls_nh(ind);
+	if (SW == CONFIG_LSCP)
+		print_cp_pf(cp_pf);
+	else
+		print_ls_uh(ls_nh);
+} else {
+	int bin = freq_to_bin(current_freq_hz);
+	if (bin < 0) {
+		lcd.print("      ");
+	} else if (bin < 10) {
+		lcd.print("   #");
+		lcd.print(bin);
+	} else if (bin < 100) {
+		lcd.print("  #");
+		lcd.print(bin);
+	} else {
+		lcd.print(" #");
+		lcd.print(bin);
+	}
+}
 }
 
 /* =========================================================================
  *  BAND DATA + parametry pasma
  * ========================================================================= */
 
-byte readBandDataPort(void)
-{
-    swaper band;
-    byte bandCode, kod;
+byte readBandDataPort(void) {
+swaper band;
+byte bandCode, kod;
 
-    band.bit.b0 = digitalRead(BAND0_PIN);
-    band.bit.b1 = digitalRead(BAND1_PIN);
-    band.bit.b2 = digitalRead(BAND2_PIN);
-    band.bit.b3 = digitalRead(BAND3_PIN);
-    bandCode = (~band.bajt) & 0x0F;
+band.bit.b0 = digitalRead(BAND0_PIN);
+band.bit.b1 = digitalRead(BAND1_PIN);
+band.bit.b2 = digitalRead(BAND2_PIN);
+band.bit.b3 = digitalRead(BAND3_PIN);
+bandCode = (~band.bajt) & 0x0F;
 
-    switch (bandCode) {
-        case 1:  kod = BAND_160; break;
-        case 2:  kod = BAND_80;  break;
-        case 3:  kod = BAND_40;  break;
-        case 4:  kod = BAND_30;  break;
-        case 5:  kod = BAND_20;  break;
-        case 6:  kod = BAND_17;  break;
-        case 7:  kod = BAND_15;  break;
-        case 8:  kod = BAND_12;  break;
-        case 9:  kod = BAND_10;  break;
-        case 10: kod = BAND_6;   break;
-        case 11: kod = BAND_60;  break;
-        default: kod = BAND_80;  break;
-    }
-
-    switch (kod) {
-        case BAND_160:
-        case BAND_80:
-        case BAND_60:
-            atu_band_params.max_cp = 0xff; atu_band_params.max_ls = 0xff;
-            atu_band_params.min_step = 0x02; break;
-        case BAND_40:
-            atu_band_params.max_cp = 0x7f; atu_band_params.max_ls = 0x7f;
-            atu_band_params.min_step = 0x02; break;
-        case BAND_30:
-            atu_band_params.max_cp = 0x5f; atu_band_params.max_ls = 0x5f;
-            atu_band_params.min_step = 0x01; break;
-        case BAND_20:
-            atu_band_params.max_cp = 0x7f; atu_band_params.max_ls = 0x7f;
-            atu_band_params.min_step = 0x01; break;
-        case BAND_17:
-            atu_band_params.max_cp = 0x3f; atu_band_params.max_ls = 0x3f;
-            atu_band_params.min_step = 0x01; break;
-        case BAND_15:
-            atu_band_params.max_cp = 0x2f; atu_band_params.max_ls = 0x2f;
-            atu_band_params.min_step = 0x01; break;
-        case BAND_12:
-        case BAND_10:
-        case BAND_6:
-            atu_band_params.max_cp = 0x1f; atu_band_params.max_ls = 0x1f;
-            atu_band_params.min_step = 0x01; break;
-        default: break;
-    }
-    return kod;
+switch (bandCode) {
+case 1:
+	kod = BAND_160;
+	break;
+case 2:
+	kod = BAND_80;
+	break;
+case 3:
+	kod = BAND_40;
+	break;
+case 4:
+	kod = BAND_30;
+	break;
+case 5:
+	kod = BAND_20;
+	break;
+case 6:
+	kod = BAND_17;
+	break;
+case 7:
+	kod = BAND_15;
+	break;
+case 8:
+	kod = BAND_12;
+	break;
+case 9:
+	kod = BAND_10;
+	break;
+case 10:
+	kod = BAND_6;
+	break;
+case 11:
+	kod = BAND_60;
+	break;
+default:
+	kod = BAND_80;
+	break;
 }
 
-void led_wr_str(uint8_t row, uint8_t col, char *lan, uint8_t len)
-{
-    (void)len;
-    lcd.setCursor(col, row);
-    lcd.print(lan);
+switch (kod) {
+case BAND_160:
+case BAND_80:
+case BAND_60:
+	atu_band_params.max_cp = 0xff;
+	atu_band_params.max_ls = 0xff;
+	atu_band_params.min_step = 0x02;
+	break;
+case BAND_40:
+	atu_band_params.max_cp = 0x7f;
+	atu_band_params.max_ls = 0x7f;
+	atu_band_params.min_step = 0x02;
+	break;
+case BAND_30:
+	atu_band_params.max_cp = 0x5f;
+	atu_band_params.max_ls = 0x5f;
+	atu_band_params.min_step = 0x01;
+	break;
+case BAND_20:
+	atu_band_params.max_cp = 0x7f;
+	atu_band_params.max_ls = 0x7f;
+	atu_band_params.min_step = 0x01;
+	break;
+case BAND_17:
+	atu_band_params.max_cp = 0x3f;
+	atu_band_params.max_ls = 0x3f;
+	atu_band_params.min_step = 0x01;
+	break;
+case BAND_15:
+	atu_band_params.max_cp = 0x2f;
+	atu_band_params.max_ls = 0x2f;
+	atu_band_params.min_step = 0x01;
+	break;
+case BAND_12:
+case BAND_10:
+case BAND_6:
+	atu_band_params.max_cp = 0x1f;
+	atu_band_params.max_ls = 0x1f;
+	atu_band_params.min_step = 0x01;
+	break;
+default:
+	break;
+}
+return kod;
+}
+
+void led_wr_str(uint8_t row, uint8_t col, char *lan, uint8_t len) {
+(void) len;
+lcd.setCursor(col, row);
+lcd.print(lan);
 }

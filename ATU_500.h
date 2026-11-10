@@ -6,7 +6,6 @@
  *
  *  Typy algorytmu ATU pochodzą z atu_tune.h.
  */
-#define DEBUG
 #ifndef ATU_500_H_
 #define ATU_500_H_
 
@@ -39,7 +38,7 @@
 #define CZAS_250MS        250
 
 #define TUNE_REQUEST_PIN  11   // sygnał do PA (HIGH = włącz tłumik 6 dB)
-#define TX_DETECT_MIN_W   0.5f   // próg detekcji TX (dla auto-load)
+#define TX_DETECT_MIN_W   0.2f   // próg detekcji TX (dla auto-load)
 /* ---------------------- Funkcje publiczne ------------------------------ */
 
 /* UI / sterowanie */
