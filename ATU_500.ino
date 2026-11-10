@@ -729,19 +729,6 @@ void setup() {
 	mode_b.interval(20);
 
 	hw_init();
-    /* Pomiar wolnej RAM (bez Serial). */
-    {
-        extern int __heap_start, *__brkval;
-        int v;
-        int free_ram = (int)&v - (__brkval == 0 ? (int)&__heap_start : (int)__brkval);
-
-        lcd.setCursor(0, 1);
-        lcd.print(F("RAM="));
-        lcd.print(free_ram);
-        lcd.print(F("   "));
-        delay(3000);
-        lcd.clear();
-    }
 /*
 	lcd.setCursor(0, 0);
     if (reset_cause & (1 << PORF))   lcd.print(F("POR  "));       Power-On Reset
@@ -836,11 +823,6 @@ static int band_first_stored_bin(uint8_t band_table_idx) {
 	return -1;
 }
 
-extern int __heap_start, *__brkval;
-int free_ram() {
-    int v;
-    return (int)&v - (__brkval == 0 ? (int)&__heap_start : (int)__brkval);
-}
 void loop() {
 	/* --- Band Data --- */
 
@@ -1255,7 +1237,6 @@ if (t22ms_flag) {
 if (t250ms_flag) {
 	show_pwr();
 	t250ms_flag = false;
-	Serial.print(F("Free RAM: ")); Serial.println(free_ram());
 }
 }
 
