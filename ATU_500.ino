@@ -42,6 +42,10 @@
  *   1.9 (2026-11-03)
  *   	- implementacja pomiaru częstotliwości: podział pasm na biny (przedziały) i pamiętanie wyniku strojenia dla danego binu w trzech bankach
  *   	- automatyczne wczytywanie ustawień z binu dla zmierzonej częstotliwości
+ *   2.0 WIP (2026-11-10)
+ *   	- AUTO na TX: auto-check SWR, wybór banku, progi ochronne 1.5 / 3.0
+ *   	- RAM: 1649 B -> 595 B (PROGMEM + F()), usunięta diagnostyka wolnego SRAM
+ *   	- przywrócone wczytywanie ustawień po zmianie pasma (Band Data -> last_bin)
  */
 
 #define DEBUG
@@ -831,15 +835,52 @@ void loop() {
 		if (new_band != current_band) {
 			current_band = new_band;
 
-            band_changed_since_tx = true;
-            /* Nowe pasmo — reset cache, żeby pierwszy TX zrobił search. */
-            memset(bin_searched_bits, 0, sizeof(bin_searched_bits));
+			band_changed_since_tx = true;
+			/* Nowe pasmo — reset cache, żeby pierwszy TX zrobił search. */
+			memset(bin_searched_bits, 0, sizeof(bin_searched_bits));
 
-			/* Nie ładujemy nic. Auto-check na TX wybierze właściwy bin
-			 * na podstawie zmierzonej częstotliwości. */
+			if (!bypass_flag) {
+				/* Odtworzenie ustawień po zmianie pasma (Band Data):
+				 * priorytet ma ostatnio używany bin tego pasma (last_bin),
+				 * fallback — pierwszy zapisany bin częstotliwościowy. */
+				int bin = eeprom_get_last_bin(current_band);
+				if (bin < 0)
+					bin = band_first_stored_freq_bin(current_band);
+
+				if (bin >= 0) {
+					atu_point_t p;
+					if (eeprom_bin_read((uint8_t) bin, 0, &p)) {
+						ind = p.ls;
+						cap = p.cp;
+						set_relays(p.ls, p.cp, p.config);
 #ifdef DEBUG
-			Serial.print(F("Band Data: pasmo "));
-			Serial.println(current_band);
+						Serial.print(F("Band Data: pasmo "));
+						Serial.print(current_band);
+						Serial.print(F(" -> bin "));
+						Serial.print(bin);
+						Serial.print(F(" (Ls="));
+						Serial.print(p.ls);
+						Serial.print(F(" Cp="));
+						Serial.print(p.cp);
+						Serial.print(F(" cfg="));
+						Serial.print(p.config);
+						Serial.println(F(")"));
+#endif
+					}
+				} else {
+#ifdef DEBUG
+					Serial.print(F("Band Data: pasmo "));
+					Serial.print(current_band);
+					Serial.println(F(" -> brak zapisanych binow"));
+#endif
+				}
+			}
+#ifdef DEBUG
+			else {
+				Serial.print(F("Band Data: pasmo "));
+				Serial.print(current_band);
+				Serial.println(F(" (BYPASS - nie laduje)"));
+			}
 #endif
 		}
 	}
