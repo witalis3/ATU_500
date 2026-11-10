@@ -1,0 +1,12 @@
+# Normalizacja końcówek linii
+#   - w repozytorium: LF
+#   - w katalogu roboczym: CRLF (Windows / Eclipse / Sloeber)
+* text=auto eol=crlf
+
+# Artefakty binarne (i tak są w .gitignore) — bez konwersji
+*.hex binary
+*.eep binary
+*.elf binary
+*.o   binary
+*.a   binary
+*.ar  binary
