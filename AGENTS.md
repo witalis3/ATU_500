@@ -81,19 +81,26 @@ $env:PATH = "D:\Sloeber443\arduinoPlugin\packages\arduino\tools\avr-gcc\7.3.0-at
 avr-size -C --mcu=atmega328p Release/ATU_500.elf
 ```
 
-### Aktualny stan pamięci (build z 2026-11-10)
+### Aktualny stan pamięci (build z 2026-11-10, po optymalizacji RAM)
 
 ```
-Program:   24974 B (76.2% Full)
-Data:       1649 B (80.5% Full)   <-- .data 1154 + .bss 495
+Program:   25074 B (76.5% Full)
+Data:        595 B (29.1% Full)   <-- było 1649 B (80.5%) przed optymalizacją
 ```
 
-**SRAM jest na 80.5% — powyżej progu ostrzegawczego.** Każda nowa zmienna globalna
-lub bufor `char[]` może doprowadzić do przepełnienia stosu i resetów. Przy każdej zmianie
-sprawdzaj `avr-size` i rozważ `PROGMEM` / `F()` / mniejsze typy.
+Zapas na stos: ~1450 B. Wcześniejsze restarty (przy 80.5%) były najprawdopodobniej
+przepełnieniem stosu — po optymalizacji ten powód powinien zniknąć.
 
-**Uwaga:** jeśli `Data + BSS` przekracza ~75% (ok. 1536 B), ostrzeż użytkownika i zaproponuj optymalizację SRAM.
-Zbyt duże zużycie RAM objawia się resetami/niestabilnością przy działaniu stosu.
+**Skąd wzięła się oszczędność (nie powtarzaj tych błędów):**
+- `BAND_BINS[]`, `CAP_PF[]`, `IND_NH[]` → `PROGMEM` + `pgm_read_*` (−162 B).
+- Wszystkie literały w `Serial.print/println` i `lcd.print` → `F("...")` (−~890 B).
+  `LiquidCrystal_I2C` dziedziczy po `Print`, więc **`lcd.print(F("..."))` działa**.
+- Bufory I2C (`Wire`/TWI) dalej mają 32 B × 5 = 160 B. Zmniejszenie wymaga
+  `-DBUFFER_LENGTH=16 -DTWI_BUFFER_LENGTH=16` w **globalnych** flagach kompilatora
+  (`.cproject`), bo `Wire.cpp`/`twi.c` to osobne jednostki kompilacji — `#define`
+  w szkicu ich nie obejmuje. Nie zrobiono: zysk 80 B nie był wart ryzyka.
+
+Progi alarmowe: `Data` > 75% (1536 B) traktuj jako powód do natychmiastowej optymalizacji.
 
 ## Wgrywanie na Arduino Nano (Windows 11, PowerShell)
 

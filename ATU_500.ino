@@ -52,9 +52,10 @@
 #define ATU_BANK_ACCEPT_SWR  1.5f
 /* Długie przytrzymanie TUNE (> 1 s) = wymuś pełne strojenie, pomiń banki. */
 #define TUNE_LONGPRESS_MS  1000
-/* Pojemności i indukcyjności poszczególnych przekaźników. */
-static const uint16_t CAP_PF[8] = { 10, 22, 44, 94, 200, 440, 940, 1820 };
-static const uint16_t IND_NH[7] = { 50, 100, 220, 450, 1000, 2200, 4400 };
+/* Pojemności i indukcyjności poszczególnych przekaźników.
+ * PROGMEM: dane stałe trzymamy w Flash, nie w RAM (oszczędność 30 B). */
+static const uint16_t CAP_PF[8] PROGMEM = { 10, 22, 44, 94, 200, 440, 940, 1820 };
+static const uint16_t IND_NH[7] PROGMEM = { 50, 100, 220, 450, 1000, 2200, 4400 };
 /* Progi mocy na linii (W) podczas strojenia.
  * Poniżej MIN — ATU czeka, wyświetla "Zwieksz moc".
  * Powyżej MAX — ATU czeka, wyświetla "Zmniejsz moc". */
@@ -171,7 +172,7 @@ typedef struct {
 	uint16_t base;
 } band_bins_t;
 
-static const band_bins_t BAND_BINS[] = { { 1800000UL, 20000UL, 10, 0 }, /* 160m: 1.800–2.000 MHz */
+static const band_bins_t BAND_BINS[] PROGMEM = { { 1800000UL, 20000UL, 10, 0 }, /* 160m: 1.800–2.000 MHz */
 { 3500000UL, 20000UL, 16, 10 }, /*  80m: 3.500–3.820 MHz */
 { 5351500UL, 15000UL, 1, 26 }, /*  60m: 5.3515–5.3665 MHz */
 { 6995000UL, 25000UL, 9, 27 }, /*  40m: 6.995–7.220 MHz */
@@ -205,8 +206,10 @@ static int band_first_stored_freq_bin(uint8_t band_idx) {
 		return -1;
 
 	const band_bins_t *b = &BAND_BINS[band_idx];
-	for (uint16_t k = 0; k < b->count; k++) {
-		uint16_t bin_global = b->base + k;
+	uint16_t count = pgm_read_word(&b->count);
+	uint16_t base = pgm_read_word(&b->base);
+	for (uint16_t k = 0; k < count; k++) {
+		uint16_t bin_global = base + k;
 		atu_point_t p;
 		if (eeprom_bin_read((uint8_t) bin_global, 0, &p)) {
 			return bin_global;
@@ -223,13 +226,17 @@ int freq_to_bin(uint32_t freq_hz) {
 
 	for (uint8_t i = 0; i < BAND_BINS_N; i++) {
 		const band_bins_t *b = &BAND_BINS[i];
-		uint32_t band_end = b->start_hz + (uint32_t) b->size_hz * b->count;
-		if (freq_hz >= b->start_hz && freq_hz < band_end) {
-			uint32_t off = freq_hz - b->start_hz;
-			uint16_t bin_in_band = off / b->size_hz;
-			if (bin_in_band >= b->count)
-				bin_in_band = b->count - 1;
-			return b->base + bin_in_band;
+		uint32_t start_hz = pgm_read_dword(&b->start_hz);
+		uint32_t size_hz = pgm_read_dword(&b->size_hz);
+		uint16_t count = pgm_read_word(&b->count);
+		uint16_t base = pgm_read_word(&b->base);
+		uint32_t band_end = start_hz + size_hz * count;
+		if (freq_hz >= start_hz && freq_hz < band_end) {
+			uint32_t off = freq_hz - start_hz;
+			uint16_t bin_in_band = off / size_hz;
+			if (bin_in_band >= count)
+				bin_in_band = count - 1;
+			return base + bin_in_band;
 		}
 	}
 	return -1;
@@ -401,13 +408,13 @@ bool set_relays(uint8_t ls, uint8_t cp, uint8_t config) {
 	if (ls != last_ls || cp != last_cp) {
 		last_ls = ls;
 		last_cp = cp;
-		Serial.print("set_relays: ls=");
+		Serial.print(F("set_relays: ls="));
 		Serial.print(ls);
-		Serial.print(" cp=");
+		Serial.print(F(" cp="));
 		Serial.print(cp);
-		Serial.print(" rb_l=0x");
+		Serial.print(F(" rb_l=0x"));
 		Serial.print(mcp_l.readGPIO(), HEX);
-		Serial.print(" rb_c=0x");
+		Serial.print(F(" rb_c=0x"));
 		Serial.println(mcp_c.readGPIO(), HEX);
 	}
 #endif
@@ -459,7 +466,7 @@ bool abort_requested(void) {
 	tune_b.update();
 	if (tune_b.fell()) {
 #ifdef DEBUG
-		Serial.println("abort_requested: TUNE -> abort");
+		Serial.println(F("abort_requested: TUNE -> abort"));
 #endif
 		tune_abort_flag = true;
 		return true;
@@ -483,14 +490,14 @@ bool power_ok(void) {
 		float p = (v_fwd_line * v_fwd_line) / 100.0f;
 
 #ifdef DEBUG
-		Serial.print("power_ok: fwd=");
+		Serial.print(F("power_ok: fwd="));
 		Serial.print(adc_fwd);
-		Serial.print(" p=");
+		Serial.print(F(" p="));
 		Serial.print(p, 1);
-		Serial.print(" -> ");
+		Serial.print(F(" -> "));
 		Serial.println(
 				(p >= ATU_TUNE_POWER_MIN_W && p < ATU_TUNE_POWER_MAX_W) ?
-						"OK" : (p < ATU_TUNE_POWER_MIN_W ? "LOW" : "HIGH"));
+						F("OK") : (p < ATU_TUNE_POWER_MIN_W ? F("LOW") : F("HIGH")));
 #endif
 
 		if (p >= ATU_TUNE_POWER_MIN_W && p < ATU_TUNE_POWER_MAX_W) {
@@ -499,14 +506,14 @@ bool power_ok(void) {
 
 				/* Wyświetl bieżącą moc i bieżący SWR (z aktualnych adc). */
 				lcd.setCursor(0, 0);
-				lcd.print("PWR=");
+				lcd.print(F("PWR="));
 				if (p >= 100.0f)
 					lcd.print((int) p);
 				else if (p >= 10.0f)
 					lcd.print(p, 1);
 				else
 					lcd.print(p, 2);
-				lcd.print("W   ");
+				lcd.print(F("W   "));
 
 				float swr_local = 99.9f;
 				if (adc_fwd >= 50) {
@@ -514,12 +521,12 @@ bool power_ok(void) {
 					read_rl(adc_fwd, adc_rev, &rl_local, &swr_local);
 				}
 				lcd.setCursor(0, 1);
-				lcd.print("SWR=");
+				lcd.print(F("SWR="));
 				if (swr_local >= 10.0f)
 					lcd.print(swr_local, 1);
 				else
 					lcd.print(swr_local, 2);
-				lcd.print("    ");
+				lcd.print(F("    "));
 			}
 			return true;
 		}
@@ -527,19 +534,19 @@ bool power_ok(void) {
 		/* Moc poza zakresem — komunikat + bieżąca moc. */
 		lcd.setCursor(0, 0);
 		if (p < ATU_TUNE_POWER_MIN_W)
-			lcd.print("Zwieksz moc     ");
+			lcd.print(F("Zwieksz moc     "));
 		else
-			lcd.print("Zmniejsz moc    ");
+			lcd.print(F("Zmniejsz moc    "));
 
 		lcd.setCursor(0, 1);
-		lcd.print("P=");
+		lcd.print(F("P="));
 		if (p < 10.0f)
 			lcd.print(p, 2);
 		else if (p < 100.0f)
 			lcd.print(p, 1);
 		else
 			lcd.print((int) p);
-		lcd.print("W   ");
+		lcd.print(F("W   "));
 
 		warning_shown = true;
 
@@ -618,17 +625,17 @@ static bool try_stored_banks(int bin, atu_point_t *best_out, float *swr_out) {
 			continue;
 
 #ifdef DEBUG
-		Serial.print("bin ");
+		Serial.print(F("bin "));
 		Serial.print(bin);
-		Serial.print(" bank ");
+		Serial.print(F(" bank "));
 		Serial.print(bank);
-		Serial.print(": Ls=");
+		Serial.print(F(": Ls="));
 		Serial.print(p.ls);
-		Serial.print(" Cp=");
+		Serial.print(F(" Cp="));
 		Serial.print(p.cp);
-		Serial.print(" cfg=");
+		Serial.print(F(" cfg="));
 		Serial.print(p.config);
-		Serial.print(" -> SWR=");
+		Serial.print(F(" -> SWR="));
 		Serial.println(swr_meas, 2);
 #endif
 
@@ -651,15 +658,15 @@ static bool try_stored_banks(int bin, atu_point_t *best_out, float *swr_out) {
     set_last_bank((uint8_t)bin, (uint8_t)best_bank);
 
 #ifdef DEBUG
-	Serial.print("Zapamietano bank ");
+	Serial.print(F("Zapamietano bank "));
 	Serial.print(best_bank);
-	Serial.print(" dla binu ");
+	Serial.print(F(" dla binu "));
 	Serial.print(bin);
-	Serial.print(" (SWR=");
+	Serial.print(F(" (SWR="));
 	Serial.print(best_swr, 2);
 	Serial.println(
 			best_swr <= ATU_BANK_ACCEPT_SWR ?
-					", OK]" : ", zly -> TUNE wymagane]");
+					F(", OK]") : F(", zly -> TUNE wymagane]"));
 #endif
 
 	if (best_out)
@@ -688,7 +695,7 @@ void setup() {
 
 #ifdef DEBUG or CZAS_STROJENIA
 	Serial.begin(115200);
-	Serial.println("setup poczatek");
+	Serial.println(F("setup poczatek"));
 #endif
 
 	mcp_l.begin_I2C(0x21);
@@ -729,19 +736,19 @@ void setup() {
         int free_ram = (int)&v - (__brkval == 0 ? (int)&__heap_start : (int)__brkval);
 
         lcd.setCursor(0, 1);
-        lcd.print("RAM=");
+        lcd.print(F("RAM="));
         lcd.print(free_ram);
-        lcd.print("   ");
+        lcd.print(F("   "));
         delay(3000);
         lcd.clear();
     }
 /*
 	lcd.setCursor(0, 0);
-    if (reset_cause & (1 << PORF))   lcd.print("POR  ");       Power-On Reset
-    else if (reset_cause & (1 << BORF))  lcd.print("BOR  ");   Brown-Out!
-    else if (reset_cause & (1 << WDRF))  lcd.print("WDR  ");   Watchdog!
-    else if (reset_cause & (1 << EXTRF)) lcd.print("EXT  ");   reset button
-    else                                 lcd.print("?    ");
+    if (reset_cause & (1 << PORF))   lcd.print(F("POR  "));       Power-On Reset
+    else if (reset_cause & (1 << BORF))  lcd.print(F("BOR  "));   Brown-Out!
+    else if (reset_cause & (1 << WDRF))  lcd.print(F("WDR  "));   Watchdog!
+    else if (reset_cause & (1 << EXTRF)) lcd.print(F("EXT  "));   reset button
+    else                                 lcd.print(F("?    "));
     delay(3000);    daj 3 s zeby odczytac
 */
     /* Licznik resetów w EEPROM (adres 1019 — wolne miejsce). */
@@ -755,9 +762,9 @@ void setup() {
 /*
      Pokaż na LCD przez 2 s.
     lcd.setCursor(0, 0);
-    lcd.print("Boot#");
+    lcd.print(F("Boot#"));
     lcd.print(boot_count);
-    lcd.print("        ");
+    lcd.print(F("        "));
     delay(1000);
     lcd.clear();
 */
@@ -765,7 +772,7 @@ void setup() {
 
     lcd.clear();
 	lcd.setCursor(0, 0);
-	lcd.print("ATU-500");
+	lcd.print(F("ATU-500"));
 	delay(500);
 	lcd.clear();
 
@@ -799,8 +806,8 @@ static bool freq_update(void) {
 		current_freq_hz = f;
 		freq_measure_active = false;
 
-		//Serial.print("FREQ: "); Serial.print(current_freq_hz);
-		//Serial.println(" Hz");
+		//Serial.print(F("FREQ: ")); Serial.print(current_freq_hz);
+		//Serial.println(F(" Hz"));
 
 		return true;
 	}
@@ -819,10 +826,12 @@ static int band_first_stored_bin(uint8_t band_table_idx) {
 	if (band_table_idx >= BAND_BINS_N)
 		return -1;
 	const band_bins_t *b = &BAND_BINS[band_table_idx];
-	for (uint16_t k = 0; k < b->count; k++) {
+	uint16_t count = pgm_read_word(&b->count);
+	uint16_t base = pgm_read_word(&b->base);
+	for (uint16_t k = 0; k < count; k++) {
 		atu_point_t p;
-		if (eeprom_bin_read(b->base + k, 0, &p))
-			return b->base + k;
+		if (eeprom_bin_read(base + k, 0, &p))
+			return base + k;
 	}
 	return -1;
 }
@@ -847,7 +856,7 @@ void loop() {
 			/* Nie ładujemy nic. Auto-check na TX wybierze właściwy bin
 			 * na podstawie zmierzonej częstotliwości. */
 #ifdef DEBUG
-			Serial.print("Band Data: pasmo ");
+			Serial.print(F("Band Data: pasmo "));
 			Serial.println(current_band);
 #endif
 		}
@@ -867,9 +876,9 @@ void loop() {
 	static unsigned long last_dbg = 0;
 	if (millis() - last_dbg > 500) {
 		last_dbg = millis();
-		Serial.print("ADC: fwd_raw=");
+		Serial.print(F("ADC: fwd_raw="));
 		Serial.print(analogRead(FWD_PIN));
-		Serial.print(" rev_raw=");
+		Serial.print(F(" rev_raw="));
 		Serial.println(analogRead(REF_PIN));
 	}
 #endif
@@ -911,11 +920,11 @@ void loop() {
             if (need_protect) {
                 tune_request(true);
 #ifdef DEBUG
-                Serial.println("TX start (TUNE_REQUEST ON, ochrona)");
+                Serial.println(F("TX start (TUNE_REQUEST ON, ochrona)"));
 #endif
             } else {
 #ifdef DEBUG
-                Serial.println("TX start (TUNE_REQUEST OFF, SWR zaufany)");
+                Serial.println(F("TX start (TUNE_REQUEST OFF, SWR zaufany)"));
 #endif
             }
         }
@@ -930,7 +939,7 @@ void loop() {
             if (!tune_flag) tune_request(false);
 
 #ifdef DEBUG
-            Serial.println("TX stop");
+            Serial.println(F("TX stop"));
 #endif
         }
 
@@ -971,10 +980,10 @@ void loop() {
 
             int bin = freq_to_bin(current_freq_hz);
 #ifdef DEBUG
-            Serial.print("Auto-check: freq="); Serial.print(current_freq_hz);
-            Serial.print(" bin=");             Serial.print(bin);
-            Serial.print(" swr=");             Serial.print(swr, 2);
-            Serial.print(" searched_ok=");
+            Serial.print(F("Auto-check: freq=")); Serial.print(current_freq_hz);
+            Serial.print(F(" bin="));             Serial.print(bin);
+            Serial.print(F(" swr="));             Serial.print(swr, 2);
+            Serial.print(F(" searched_ok="));
             Serial.println((bin >= 0) ? get_searched(bin) : 0);
 #endif
 
@@ -986,7 +995,7 @@ void loop() {
             else if (swr < AUTO_SWR_SEARCH_THRESHOLD) {
                 /* SWR < 1.5 — wystarczająco dobry, nie szukamy. */
 #ifdef DEBUG
-                Serial.println("Auto-check: SWR < 1.5, TUNE_REQUEST OFF");
+                Serial.println(F("Auto-check: SWR < 1.5, TUNE_REQUEST OFF"));
 #endif
                 last_swr_good         = true;
                 tune_request(false);
@@ -998,7 +1007,7 @@ void loop() {
                 if (swr < AUTO_SWR_PROTECT_THRESHOLD) {
                     /* 1.5–3.0: akceptujemy, PA safe. */
 #ifdef DEBUG
-                    Serial.println("Auto-check: SWR 1.5-3.0, juz szukane, TUNE_REQUEST OFF");
+                    Serial.println(F("Auto-check: SWR 1.5-3.0, juz szukane, TUNE_REQUEST OFF"));
 #endif
                     last_swr_good     = true;
                     tune_request(false);
@@ -1006,7 +1015,7 @@ void loop() {
                 } else {
                     /* ≥ 3.0 mimo szukania: ostrzeżenie + ochrona. */
 #ifdef DEBUG
-                    Serial.println("Auto-check: SWR >= 3.0, juz szukane, TUNE_REQUEST ON");
+                    Serial.println(F("Auto-check: SWR >= 3.0, juz szukane, TUNE_REQUEST ON"));
 #endif
                     last_swr_good     = false;
                     tune_request(true);
@@ -1016,7 +1025,7 @@ void loop() {
             else {
                 /* Pierwszy raz w tym binie — szukamy banku. */
 #ifdef DEBUG
-                Serial.println("Auto-check: szukam banku (pierwszy raz dla tego binu)");
+                Serial.println(F("Auto-check: szukam banku (pierwszy raz dla tego binu)"));
 #endif
                 tune_request(true);
                 atu_point_t stored;
@@ -1026,18 +1035,18 @@ void loop() {
 
                 if (ok && applied_swr < AUTO_SWR_PROTECT_THRESHOLD) {
 #ifdef DEBUG
-                    Serial.print("Auto-check: bank SWR=");
+                    Serial.print(F("Auto-check: bank SWR="));
                     Serial.print(applied_swr, 2);
-                    Serial.println(", TUNE_REQUEST OFF");
+                    Serial.println(F(", TUNE_REQUEST OFF"));
 #endif
                     last_swr_good     = true;
                     tune_request(false);
                     need_tune_warning = false;
                 } else {
 #ifdef DEBUG
-                    Serial.print("Auto-check: brak dobrego banku (SWR=");
+                    Serial.print(F("Auto-check: brak dobrego banku (SWR="));
                     Serial.print(applied_swr, 2);
-                    Serial.println("), TUNE_REQUEST ON");
+                    Serial.println(F("), TUNE_REQUEST ON"));
 #endif
                     last_swr_good     = false;
                     tune_request(true);
@@ -1098,11 +1107,11 @@ if (t22ms_flag) {
 
         if (from_bank) {
 #ifdef DEBUG
-            Serial.print("Zastosowano bank z binu ");
+            Serial.print(F("Zastosowano bank z binu "));
             Serial.print(used_bin);
-            Serial.print(": Ls=");  Serial.print(stored.ls);
-            Serial.print(" Cp=");   Serial.print(stored.cp);
-            Serial.print(" cfg=");  Serial.println(stored.config);
+            Serial.print(F(": Ls="));  Serial.print(stored.ls);
+            Serial.print(F(" Cp="));   Serial.print(stored.cp);
+            Serial.print(F(" cfg="));  Serial.println(stored.config);
 #endif
             /* Bank znaleziony z SWR ≤ ATU_BANK_ACCEPT_SWR (1.5) — zaufany. */
             last_swr_good = true;
@@ -1179,8 +1188,7 @@ if (t22ms_flag) {
 					set_relays(ind, cap, p.config);
 
 #ifdef DEBUG
-					Serial.println(
-							"BYPASS off po zmianie pasma: zaladowano bank 0");
+					Serial.println(F("BYPASS off po zmianie pasma: zaladowano bank 0"));
 #endif
 				} else {
 					/* Brak wpisu — pozostaw wyłączone */
@@ -1198,7 +1206,7 @@ if (t22ms_flag) {
 	if (mode_b.fell() && !tune_flag) {
 		display_mode = (display_mode == 0) ? 1 : 0;
 #ifdef DEBUG
-		Serial.print("Display mode: ");
+		Serial.print(F("Display mode: "));
 		Serial.println(display_mode);
 #endif
 	}
@@ -1247,7 +1255,7 @@ if (t22ms_flag) {
 if (t250ms_flag) {
 	show_pwr();
 	t250ms_flag = false;
-	Serial.print("Free RAM: "); Serial.println(free_ram());
+	Serial.print(F("Free RAM: ")); Serial.println(free_ram());
 }
 }
 
@@ -1259,7 +1267,7 @@ void set_sw(byte SW_in) {
 if (SW_in == SW)
 	return;
 #ifdef DEBUG
-Serial.print("SW: ");
+Serial.print(F("SW: "));
 Serial.println(SW_in);
 #endif
 digitalWrite(SW_PIN, SW_in);
@@ -1274,7 +1282,7 @@ mcp_c.writeGPIO(0x00);
 SW = 0xFF; /* wymuś, że set_sw() faktycznie przełączy pin */
 set_sw(0);
 #ifdef DEBUG
-Serial.println("BYPASS: wszystkie przekaźniki OFF");
+Serial.println(F("BYPASS: wszystkie przekaźniki OFF"));
 #endif
 }
 
@@ -1290,7 +1298,7 @@ static uint16_t compute_cp_pf(uint8_t bits) {
 uint16_t total = 0;
 for (uint8_t i = 0; i < 8; i++) {
 	if (bits & (1u << i))
-		total += CAP_PF[i];
+		total += pgm_read_word(&CAP_PF[i]);
 }
 return total;
 }
@@ -1300,7 +1308,7 @@ static uint16_t compute_ls_nh(uint8_t bits) {
 uint16_t total = 0;
 for (uint8_t i = 0; i < 7; i++) {
 	if (bits & (1u << i))
-		total += IND_NH[i];
+		total += pgm_read_word(&IND_NH[i]);
 }
 return total;
 }
@@ -1405,7 +1413,7 @@ static void print_freq_mhz(uint32_t hz) {
 char buf[7];
 
 if (hz == 0) {
-	lcd.print("  --- ");
+	lcd.print(F("  --- "));
 	return;
 }
 
@@ -1435,19 +1443,19 @@ void show_pwr(void) {
 /* Komunikat "Strojenie!" ma priorytet nad normalnym PWR. */
 if (need_tune_warning) {
 	lcd.setCursor(0, 0);
-	lcd.print("Strojenie!      ");
+	lcd.print(F("Strojenie!      "));
 } else {
 	float p_w = measure_power_w();
 	lcd.setCursor(0, 0);
-	lcd.print("PWR=");
+	lcd.print(F("PWR="));
 	if (p_w >= 100.0f)
 		lcd.print((int) p_w);
 	else if (p_w >= 10.0f)
 		lcd.print(p_w, 1);
 	else
 		lcd.print(p_w, 2);
-	lcd.print("W");
-	lcd.print(bypass_flag ? "_" : " ");
+	lcd.print(F("W"));
+	lcd.print(bypass_flag ? F("_") : F(" "));
 	lcd.print(' ');
 	if (display_mode == 0) {
 		uint16_t cp_pf = compute_cp_pf(cap);
@@ -1469,7 +1477,7 @@ if (swr_val > 99.9f)
 	swr_val = 99.9f;
 
 lcd.setCursor(0, 1);
-lcd.print("SWR=");
+lcd.print(F("SWR="));
 if (swr_val >= 10.0f) {
 	int s10 = (int) (swr_val * 10.0f + 0.5f);
 	lcd.print((char) ('0' + (s10 / 100) % 10));
@@ -1483,7 +1491,7 @@ if (swr_val >= 10.0f) {
 	lcd.print((char) ('0' + (s100 / 10) % 10));
 	lcd.print((char) ('0' + s100 % 10));
 }
-lcd.print("  ");
+lcd.print(F("  "));
 
 if (display_mode == 0) {
 	uint16_t cp_pf = compute_cp_pf(cap);
@@ -1495,15 +1503,15 @@ if (display_mode == 0) {
 } else {
 	int bin = freq_to_bin(current_freq_hz);
 	if (bin < 0) {
-		lcd.print("      ");
+		lcd.print(F("      "));
 	} else if (bin < 10) {
-		lcd.print("   #");
+		lcd.print(F("   #"));
 		lcd.print(bin);
 	} else if (bin < 100) {
-		lcd.print("  #");
+		lcd.print(F("  #"));
 		lcd.print(bin);
 	} else {
-		lcd.print(" #");
+		lcd.print(F(" #"));
 		lcd.print(bin);
 	}
 }
