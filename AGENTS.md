@@ -267,6 +267,48 @@ Projekt i tak jest odtwarzalny, bo stan trzyma repo:
 Dlatego **po każdej większej zmianie aktualizuj ten plik i nagłówek wersji
 w `ATU_500.ino`** — to one są „pamięcią projektu", niezależną od modelu.
 
+### Sesje: nazywanie i rytm pracy
+
+**Nowa sesja** (przycisk „+" / `command.session.new`) = ten sam katalog projektu,
+ale **pusty kontekst rozmowy**. Model nie pamięta wcześniejszych ustaleń, dopóki
+nie wczyta `AGENTS.md`, `git log` i plików źródłowych. Stara sesja zostaje
+nietknięta — nic nie jest usuwane.
+
+**Powrót do sesji**: polecenie „Search sessions" (`command.session.search`).
+Z terminala (CLI nie ma w PATH, wołaj pełną ścieżką):
+
+```powershell
+$cli = "C:\Users\witol\AppData\Local\Programs\ai.opencode.desktop\resources\opencode-cli.exe"
+& $cli session list                     # sesje w tym projekcie
+& $cli session export ses_... > ses.json
+& $cli session import ses.json
+```
+
+**Nazywanie**: polecenie „Rename session" (`command.session.rename`).
+Domyślne tytuły (`New session - 2026-11-11T...`) generuje tani model i bywają
+bez sensu — warto zmienić na coś w stylu
+`ATU_500 2.0 WIP — AUTO, Band Data, Pololu ISP`.
+Programowo: `PATCH /api/session/<id>` z `{"title": "..."}`; z PowerShella 5.1
+cytowanie JSON-a do natywnego exe jest zawodne — wygodniej w GUI.
+
+**Rytm pracy (dla szybkości):**
+
+1. Jedna sesja = jedno zadanie (np. „160 m — nowe banki", potem osobno
+   „dwie anteny — wybór banku").
+2. Na koniec zadania: commit + krótki wpis w tym pliku i w nagłówku `ATU_500.ino`.
+3. Logi z Serial wklejać **chudo** — tylko `TX start`, `Auto-load`, `Auto-check`;
+   nie 200 linii `ADC: fwd_raw=0` (to kB kontekstu przy każdej wiadomości).
+
+| | Nowa sesja | Kompaktowanie (automatyczne) |
+|---|---|---|
+| Historia | zostaje w starej sesji, nie jest wysyłana | streszczana przy limicie kontekstu |
+| Straty | brak | streszczenie jest **stratne** (`keep.tokens` = 15k) |
+| Kiedy | nowy temat / etap | sesja robi się za długa |
+
+Sesja jest przypisana do **katalogu** (`session_v2.directory`). Przeniesienie
+folderu projektu zostawia sesję przy starej ścieżce — służy do tego
+`/api/session/{id}/move`, ale prościej nie przenosić.
+
 ### Kopia zapasowa sesji
 
 Baza jest zablokowana, gdy aplikacja działa — **najpierw zamknij OpenCode**.
