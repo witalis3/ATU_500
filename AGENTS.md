@@ -210,3 +210,85 @@ avrdude -C ".../etc/avrdude.conf" -c stk500v2 -p atmega328p -P COM14 -b 115200 `
   `ATU_500.ino` używa **tabów**, pliki `.cpp`/`.h` — 4 spacji. Nie mieszaj stylu w obrębie funkcji.
 - Zawsze po zmianach: `.\build.ps1` i podaj wynik `avr-size`.
 - Nie zgaduj zachowania sprzętu — jeśli logika zależy od kalibracji (CAP_PF, IND_NH, FREQ_CAL_FACTOR), zapytaj użytkownika.
+
+## OpenCode / model AI — wznowienie pracy i kopia sesji
+
+Projekt jest rozwijany w **OpenCode Desktop** (nie ma CLI `opencode` w PATH).
+Konto OpenCode **nie jest potrzebne** — używany jest darmowy model
+`opencode/deepseek-v4.1-flash-free` (free tier działa w kliencie bez logowania).
+
+### Gdzie leży historia (stan z 2026-11-11)
+
+| Co | Gdzie |
+|---|---|
+| Sesje i wiadomości | `%USERPROFILE%\.local\share\opencode\opencode.db` (SQLite) |
+| Logi | `%USERPROFILE%\.local\share\opencode\log\` |
+| Obrazy/preview | `%USERPROFILE%\AppData\Roaming\ai.opencode.desktop\` |
+| Konfiguracja CLI (theme, keybindy) | `%USERPROFILE%\.config\opencode\cli.json` |
+
+Wszystko jest **lokalne** — brak konta = brak synchronizacji z chmurą.
+Sesja jest przypisana do katalogu projektu (tabela `project_directory`), a model
+jest tylko **jednym polem** w rekordzie sesji (`session_v2.model`), więc zmiana
+modelu nie kasuje historii.
+
+### Gdy model zniknie z katalogu
+
+Darmowe modele są „free for a limited time". Po usunięciu z katalogu:
+sesja nadal się otwiera i historię można czytać, ale wysłanie wiadomości kończy
+się `Model unavailable`. Wystarczy **wybrać inny model w tej samej sesji**
+(selektor modelu / `/models`) — wybór dotyczy tylko bieżącej sesji, nie zmienia
+konfiguracji, a cały kontekst rozmowy zostaje.
+
+Kolejność wyboru następcy:
+
+1. **Inny model free** — bez konta. Zero-retention mają: `glm-5.3-flash-free`,
+   `minimax-m3.1-flash-free`, `mimo-v2.6-flash-free`, `nemotron-3.5-lightning-free`.
+   **Unikać przy kodzie:** `iceman-free`, `inkling-2-small-free` (dane do treningu).
+2. **Konto Console** (<https://opencode.ai/console>, rejestracja darmowa) —
+   modele płatne pay-as-you-go (np. `deepseek-v4.1-flash` = $0.30/$1.20 za 1M
+   tokenów) albo subskrypcja **Go** $10/mies. Alternatywa bez logowania:
+   zmienna `OPENCODE_API_KEY` z kluczem Console.
+3. **Własny klucz dostawcy** przez `/connect` (DeepSeek, OpenRouter, Gemini…) —
+   wtedy katalog OpenCode przestaje mieć znaczenie.
+4. **Model lokalny** — Ollama / LM Studio / vLLM są wykrywane automatycznie
+   (`ollama/...`, `lmstudio/...`, `vllm/...`); offline, bez limitów.
+
+### Najgorszy scenariusz: nowa sesja, inny model, zero historii
+
+Projekt i tak jest odtwarzalny, bo stan trzyma repo:
+
+1. Otwórz katalog `ATU_500` w OpenCode (nowa sesja).
+2. Asystent czyta **ten plik** — piny, progi, procedury budowania/wgrywania,
+   aktualne `avr-size`, zasady SRAM.
+3. `git log --oneline -15` pokazuje stan i drogę dojścia (`d116ecd` = 2.0 WIP:
+   szybkie AUTO, pamięć per-pasmowa).
+4. `.\build.ps1` weryfikuje, że drzewo się kompiluje.
+
+Dlatego **po każdej większej zmianie aktualizuj ten plik i nagłówek wersji
+w `ATU_500.ino`** — to one są „pamięcią projektu", niezależną od modelu.
+
+### Kopia zapasowa sesji
+
+Baza jest zablokowana, gdy aplikacja działa — **najpierw zamknij OpenCode**.
+Kopiuj wszystkie trzy pliki (`-wal`/`-shm` zawierają najnowsze wiadomości):
+
+```powershell
+$src = "$env:USERPROFILE\.local\share\opencode"
+$dst = "D:\backup\opencode-2026-11-11"
+New-Item -ItemType Directory -Force -Path $dst | Out-Null
+Copy-Item "$src\opencode.db","$src\opencode.db-wal","$src\opencode.db-shm" $dst -Force
+```
+
+Odtworzenie: skopiuj pliki z powrotem na tę samą ścieżkę przy zamkniętej aplikacji.
+
+### Sprawdzenie, czy jesteś zalogowany
+
+Bez konta tabele `account`, `account_state`, `control_account` i `credential`
+w `opencode.db` są **puste** (0 wierszy). Stan na 2026-11-11: brak konta, brak
+zapisanych kluczy API, brak `auth.json`. Jeśli kiedykolwiek pojawi się
+`%USERPROFILE%\.config\opencode\auth.json` — to znaczy, że podłączono dostawcę
+przez `/connect`.
+
+> `%USERPROFILE%\.config\opencode\service.json` zawiera `password` — to hasło
+> **lokalnej usługi** OpenCode (chroni API na `127.0.0.1` przed innymi procesami),
+> nie dane konta. Nie wysyłaj tego pliku nigdzie.
