@@ -81,11 +81,11 @@ $env:PATH = "D:\Sloeber443\arduinoPlugin\packages\arduino\tools\avr-gcc\7.3.0-at
 avr-size -C --mcu=atmega328p Release/ATU_500.elf
 ```
 
-### Aktualny stan pamięci (build z 2026-11-10, po optymalizacji RAM)
+### Aktualny stan pamięci (build z 2026-11-11)
 
 ```
-Program:   25074 B (76.5% Full)
-Data:        595 B (29.1% Full)   <-- było 1649 B (80.5%) przed optymalizacją
+Program:   25732 B (78.5% Full)
+Data:        596 B (29.1% Full)   <-- było 1649 B (80.5%) przed optymalizacją
 ```
 
 Zapas na stos: ~1450 B. Wcześniejsze restarty (przy 80.5%) były najprawdopodobniej
@@ -119,6 +119,47 @@ avrdude -C "D:/Sloeber443/arduinoPlugin/packages/arduino/tools/avrdude/6.3.0-ard
 ```
 
 **Ważne:** `-D` jest istotne — bez niego avrdude kasuje EEPROM i tracisz banki ustawień ATU.
+
+## Wgrywanie ze Sloebera (programator Pololu USB AVR Programmer v2.1)
+
+Sprzęt: Pololu v2.1 wystawia **dwa** porty COM:
+
+| Port | Opis | Do czego |
+|---|---|---|
+| `COM14` | Pololu ... **Programming Port** | ISP przez programator (STK500v2) |
+| `COM15` | Pololu ... TTL Serial Port | zwykły UART do TX/RX płytki |
+
+Uwaga: numeracja portów zmienia się — sprawdzaj przez
+`Get-CimInstance Win32_SerialPort`, bo `COM14` bywał wcześniej portem CH340 Nano.
+
+**Dwie różne akcje w Sloeberze** (to najczęstsza pułapka):
+
+- **„Upload Sketch"** (żółta strzałka na głównym pasku) → `-c{upload.protocol}`,
+  czyli dla Nano `-c arduino` (bootloader po serialu). Na porcie programatora
+  kończy się to `avrdude: programmer is not responding`.
+- **„Sloeber → Program"** (menu Sloeber, ewentualnie strzałka w górę na pasku
+  „Sloeber Extra tools") → `-c{protocol} {program.extra_params}` i **tego używać**
+  przy programatorze ISP.
+
+Konfiguracja (jednorazowa):
+
+1. Plik `D:\Sloeber443\arduinoPlugin\packages\arduino\hardware\avr\1.8.6\externalprogrammers.txt`
+   (czytany obok `programmers.txt`) definiuje programator `pololu_stk500v2`:
+   `protocol=stk500v2`, `program.extra_params=-P{serial.port} -b115200 -D`.
+   `-D` chroni EEPROM z bankami strojeń.
+2. Projekt → Properties → Arduino → **Upload protocol** = `Pololu USB AVR Programmer (STK500v2)`,
+   **Port** = `COM14` (Programming Port).
+3. Wgrywanie: menu **Sloeber → Program**.
+
+Sprawdzone z terminala (avrdude 8.1, podmieniony w Sloeberze; stary config
+zachowany jako `etc/avrdude_org.conf`):
+
+```powershell
+avrdude -C ".../etc/avrdude.conf" -c stk500v2 -p atmega328p -P COM14 -b 115200 `
+  -U signature:r:-:h        # 0x1E 0x95 0x0F = ATmega328P (test, nic nie zapisuje)
+```
+
+`-b` nie ma znaczenia dla portu Programming (USB CDC), działa 57600 i 115200.
 
 ## Git
 
