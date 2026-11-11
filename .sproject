@@ -1,7 +1,7 @@
 Config.Release.board.BOARD.ID=nano
 Config.Release.board.BOARD.MENU.cpu=atmega328
 Config.Release.board.BOARD.TXT=D:\Sloeber443\arduinoPlugin\packages\arduino\hardware\avr\1.8.6\boards.txt
-Config.Release.board.PROGRAMMER.NAME=Atmel STK500 development board
+Config.Release.board.PROGRAMMER.NAME=Pololu USB AVR Programmer (STK500v2)
 Config.Release.board.UPLOAD.PORT=COM14
 Config.Release.compile.sloeber.extra.all=
 Config.Release.compile.sloeber.extra.archive=
