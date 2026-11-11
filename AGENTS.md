@@ -118,7 +118,9 @@ avrdude -C "D:/Sloeber443/arduinoPlugin/packages/arduino/tools/avrdude/6.3.0-ard
   -Uflash:w:Release/ATU_500.hex:i
 ```
 
-**Ważne:** `-D` jest istotne — bez niego avrdude kasuje EEPROM i tracisz banki ustawień ATU.
+**Ważne:** przy wgrywaniu przez bootloader (`-c arduino`) `-D` nadal jest wskazane
+(tyle, że i tak EEPROM chroni `EESAVE`, więc `-D` to już tylko druga linia obrony).
+Przy **ISP/STK500v2 `-D` jest błędem** — patrz sekcja Sloeber niżej.
 
 ## Wgrywanie ze Sloebera (programator Pololu USB AVR Programmer v2.1)
 
@@ -145,11 +147,34 @@ Konfiguracja (jednorazowa):
 
 1. Plik `D:\Sloeber443\arduinoPlugin\packages\arduino\hardware\avr\1.8.6\externalprogrammers.txt`
    (czytany obok `programmers.txt`) definiuje programator `pololu_stk500v2`:
-   `protocol=stk500v2`, `program.extra_params=-P{serial.port} -b115200 -D`.
-   `-D` chroni EEPROM z bankami strojeń.
+   `protocol=stk500v2`, `program.extra_params=-P{serial.port} -b115200`.
+   **Bez `-D`** — patrz niżej. Po zmianie tego pliku zrestartuj Sloebera.
 2. Projekt → Properties → Arduino → **Upload protocol** = `Pololu USB AVR Programmer (STK500v2)`,
    **Port** = `COM14` (Programming Port).
 3. Wgrywanie: menu **Sloeber → Program**.
+
+**Dlaczego bez `-D` przy ISP (sprawdzone empirycznie):**
+
+`-D` wstrzymuje *chip erase*. Przy bootloaderze Arduino to działa, bo bootloader
+sam kasuje strony przed zapisem. Przy ISP (STK500v2) nikt tego nie robi, a flash
+da się programować tylko z 1→0 — strony wymagające 0→1 zostają stare. Objaw:
+
+```
+Warning: flash verification mismatch
+  device 0x02 != input 0x03 at addr 0x0003
+```
+
+(w kośći siedział stary wsad). Bez `-D`: `25732 bytes of flash verified`.
+
+**EEPROM chroni sprzętowo `EESAVE`, nie `-D`:**
+
+- `hfuse = 0xD6` → bit3 EESAVE = 0 = **zapis EEPROM podczas chip erase zablokowany**.
+- Test: `avrdude -e` (chip erase) → odczyt EEPROM → **0 różnych bajtów**.
+- `lfuse = 0xFF`, `lock = 0xFF`.
+
+Zapasowo: przed każdym ryzykownym wgraniem można zrobić kopię
+`-U eeprom:r:Release\eeprom_backup.eep:i` i przywrócić `-U eeprom:w:...:i`
+(format Intel HEX — `:i`, nie `:r`; plik `.bin` nie zadziała z `:i`).
 
 Sprawdzone z terminala (avrdude 8.1, podmieniony w Sloeberze; stary config
 zachowany jako `etc/avrdude_org.conf`):
