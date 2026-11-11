@@ -60,6 +60,9 @@
  *   	  ciągłej nośnej — nie blokuje kluczowania CW
  *   	- TUNE_REQUEST na starcie TX tylko gdy stan przekaźników nieznany
  *   	  (koniec dławienia 6 dB na każdym elemencie, "ochrona: poprzedni SWR")
+ *   	- Band Data: wybór binu najpierw z ostatniego pomiaru częstotliwości
+ *   	  (świeży i należący do nowego pasma), potem last_bin, na końcu
+ *   	  pierwszy zapisany bin pasma — mniej przełączeń po zmianie pasma
  */
 
 #define DEBUG
@@ -107,6 +110,11 @@ static const uint16_t IND_NH[7] PROGMEM = { 50, 100, 220, 450, 1000, 2200, 4400 
  * dłuższej nośnej (SSB, FT8, TUNE). */
 #define AUTO_SEARCH_MIN_TX_MS  400
 
+/* Jak długo pomiar częstotliwości uznajemy za świeży przy zmianie pasma
+ * (Band Data). Zabezpieczeniem jest test przynależności binu do pasma —
+ * stary pomiar z innego pasma i tak zostanie odrzucony. */
+#define FREQ_FRESH_FOR_BAND_MS  5000UL
+
 #define MODE_BUTTON_PIN   A3   // przełączanie trybu wyświetlania LCD button4, prawy górny
 
 //#define SERIAL_RX_BUFFER_SIZE 16
@@ -133,6 +141,7 @@ Bounce mode_b = Bounce();	// przycisk zmiany wyświetlania
 /* Pomiar częstotliwości — nieblokujący, wywoływany co 22 ms */
 #include <FreqCounter.h>
 static uint32_t current_freq_hz = 0; /* Hz, 0 = brak sygnału */
+static unsigned long freq_last_ms = 0; /* millis() ostatniego udanego pomiaru */
 static bool freq_measure_active = false;
 static unsigned long freq_measure_start = 0;
 static uint8_t display_mode = 0; /* 0 = główny (L/C), 1 = częstotliwość */
@@ -268,6 +277,17 @@ int freq_to_bin(uint32_t freq_hz) {
 		}
 	}
 	return -1;
+}
+
+/* Czy globalny indeks binu freq należy do pasma `band_code`
+ * (indeks w BAND_BINS[] = kod Band Data)? */
+static bool bin_in_band(uint8_t band_code, int bin) {
+	if (band_code >= BAND_BINS_N || bin < 0)
+		return false;
+	const band_bins_t *b = &BAND_BINS[band_code];
+	uint16_t base = pgm_read_word(&b->base);
+	uint16_t count = pgm_read_word(&b->count);
+	return (bin >= (int) base && bin < (int) (base + count));
 }
 
 /* ---------------------- Zmienne globalne ------------------------------- */
@@ -866,36 +886,66 @@ void loop() {
 
 			if (!bypass_flag) {
 				/* Odtworzenie ustawień po zmianie pasma (Band Data):
-				 * priorytet ma ostatnio używany bin tego pasma (last_bin),
-				 * fallback — pierwszy zapisany bin częstotliwościowy. */
-				int bin = eeprom_get_last_bin(current_band);
-				if (bin < 0)
-					bin = band_first_stored_freq_bin(current_band);
+				 * 1) bin z ostatniego pomiaru częstotliwości — tylko gdy
+				 *    pomiar jest świeży i należy do NOWEGO pasma (inaczej
+				 *    wskazywałby bin z poprzedniego pasma),
+				 * 2) ostatnio używany bin tego pasma (last_bin),
+				 * 3) pierwszy zapisany bin częstotliwościowy tego pasma. */
+				int bin = -1;
+				bool from_freq = false;
+				atu_point_t p;
+				bool have = false;
 
-				if (bin >= 0) {
-					atu_point_t p;
-					if (eeprom_bin_read((uint8_t) bin, 0, &p)) {
-						ind = p.ls;
-						cap = p.cp;
-						set_relays(p.ls, p.cp, p.config);
-						/* Stan przekaźników jest znany → nie ma powodu
-						 * tłumić pierwszej transmisji (ochrona PA). */
-						band_config_loaded = true;
-						applied_bin = bin;
-#ifdef DEBUG
-						Serial.print(F("Band Data: pasmo "));
-						Serial.print(current_band);
-						Serial.print(F(" -> bin "));
-						Serial.print(bin);
-						Serial.print(F(" (Ls="));
-						Serial.print(p.ls);
-						Serial.print(F(" Cp="));
-						Serial.print(p.cp);
-						Serial.print(F(" cfg="));
-						Serial.print(p.config);
-						Serial.println(F(")"));
-#endif
+				/* 1) świeży pomiar częstotliwości, jeśli wypada w nowym pasmie */
+				if (current_freq_hz > 0
+						&& (millis() - freq_last_ms) <= FREQ_FRESH_FOR_BAND_MS) {
+					int fb = freq_to_bin(current_freq_hz);
+					if (bin_in_band(current_band, fb)
+							&& eeprom_bin_read((uint8_t) fb, 0, &p)) {
+						bin = fb;
+						from_freq = true;
+						have = true;
 					}
+				}
+				/* 2) ostatnio używany bin tego pasma */
+				if (!have) {
+					int b = eeprom_get_last_bin(current_band);
+					if (b >= 0 && eeprom_bin_read((uint8_t) b, 0, &p)) {
+						bin = b;
+						have = true;
+					}
+				}
+				/* 3) pierwszy zapisany bin częstotliwościowy tego pasma */
+				if (!have) {
+					int b = band_first_stored_freq_bin(current_band);
+					if (b >= 0 && eeprom_bin_read((uint8_t) b, 0, &p)) {
+						bin = b;
+						have = true;
+					}
+				}
+
+				if (have) {
+					ind = p.ls;
+					cap = p.cp;
+					set_relays(p.ls, p.cp, p.config);
+					/* Stan przekaźników jest znany → nie ma powodu
+					 * tłumić pierwszej transmisji (ochrona PA). */
+					band_config_loaded = true;
+					applied_bin = bin;
+#ifdef DEBUG
+					Serial.print(F("Band Data: pasmo "));
+					Serial.print(current_band);
+					Serial.print(F(" -> bin "));
+					Serial.print(bin);
+					Serial.print(F(" (Ls="));
+					Serial.print(p.ls);
+					Serial.print(F(" Cp="));
+					Serial.print(p.cp);
+					Serial.print(F(" cfg="));
+					Serial.print(p.config);
+					Serial.print(from_freq ? F(") [freq]") : F(")"));
+					Serial.println();
+#endif
 				} else {
 					applied_bin = -1; /* brak wpisu — stan nieznany */
 #ifdef DEBUG
@@ -952,8 +1002,10 @@ void loop() {
 
 		/* Pomiar częstotliwości — poza strojeniem. */
 		if (!tune_flag) {
-			if (freq_update())
+			if (freq_update()) {
 				freq_fresh = true;
+				freq_last_ms = millis();
+			}
 		}
 
 		/* --- Detekcja start/stop nadawania --- */
