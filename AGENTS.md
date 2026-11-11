@@ -153,6 +153,16 @@ Konfiguracja (jednorazowa):
    **Port** = `COM14` (Programming Port).
 3. Wgrywanie: menu **Sloeber → Program**.
 
+**Uwaga: Sloeber czyta `*.sloeber.txt`, nie `*.txt`.**
+
+Sloeber kopiuje `programmers.txt`, `externalprogrammers.txt`, `boards.txt`, `platform.txt`
+do `programmers.sloeber.txt`, `externalprogrammers.sloeber.txt`, `boards.sloeber.txt`,
+`platform.sloeber.txt` (klasa `WorkAround.MakeProgrammersSloeberTXT`) i **te kopie**
+są źródłem ustawień. W kopii `{serial.port}` zamieniane jest na `${serial.port}`.
+Efekt: edycja samego `*.txt` bywa ignorowana (stara definicja z `-D` żyła dalej
+i trafiała do komendy mimo poprawionego pliku źródłowego).
+Poprawiaj **oba** pliki — źródłowy i `.sloeber.txt`.
+
 **Dlaczego bez `-D` przy ISP (sprawdzone empirycznie):**
 
 `-D` wstrzymuje *chip erase*. Przy bootloaderze Arduino to działa, bo bootloader
