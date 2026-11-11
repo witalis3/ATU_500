@@ -84,8 +84,8 @@ avr-size -C --mcu=atmega328p Release/ATU_500.elf
 ### Aktualny stan pamięci (build z 2026-11-11)
 
 ```
-Program:   25732 B (78.5% Full)
-Data:        596 B (29.1% Full)   <-- było 1649 B (80.5%) przed optymalizacją
+Program:   26094 B (79.6% Full)
+Data:        597 B (29.2% Full)   <-- było 1649 B (80.5%) przed optymalizacją
 ```
 
 Zapas na stos: ~1450 B. Wcześniejsze restarty (przy 80.5%) były najprawdopodobniej
