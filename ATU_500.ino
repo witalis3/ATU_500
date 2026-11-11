@@ -46,6 +46,9 @@
  *   	- AUTO na TX: auto-check SWR, wybór banku, progi ochronne 1.5 / 3.0
  *   	- RAM: 1649 B -> 595 B (PROGMEM + F()), usunięta diagnostyka wolnego SRAM
  *   	- przywrócone wczytywanie ustawień po zmianie pasma (Band Data -> last_bin)
+ *   	- brak tłumienia (TUNE_REQUEST) pierwszej transmisji po zmianie pasma,
+ *   	  gdy konfiguracja została wczytana z EEPROM; szybka ocena SWR bez
+ *   	  czekania na pomiar częstotliwości
  */
 
 #define DEBUG
@@ -120,6 +123,7 @@ static uint8_t display_mode = 0; /* 0 = główny (L/C), 1 = częstotliwość */
 static bool tx_active = false; /* czy nadawanie trwa */
 static bool last_swr_good          = false;  /* czy poprzedni TX zakończył się SWR ≤ 3 */
 static bool band_changed_since_tx  = true;   /* pierwszy TX po starcie = traktuj jak zmianę */
+static bool band_config_loaded     = false;  /* czy po zmianie pasma wczytano ustawienia z EEPROM */
 static bool freq_fresh = false; /* czy freq zmierzona od początku TX */
 static bool auto_load_done = false; /* czy próbowaliśmy auto-load w tej sesji TX */
 static unsigned long tx_start_ms = 0;
@@ -834,6 +838,7 @@ void loop() {
 		byte new_band = readBandDataPort();
 		if (new_band != current_band) {
 			current_band = new_band;
+			band_config_loaded = false;
 
 			band_changed_since_tx = true;
 			/* Nowe pasmo — reset cache, żeby pierwszy TX zrobił search. */
@@ -853,6 +858,9 @@ void loop() {
 						ind = p.ls;
 						cap = p.cp;
 						set_relays(p.ls, p.cp, p.config);
+						/* Stan przekaźników jest znany → nie ma powodu
+						 * tłumić pierwszej transmisji (ochrona PA). */
+						band_config_loaded = true;
 #ifdef DEBUG
 						Serial.print(F("Band Data: pasmo "));
 						Serial.print(current_band);
@@ -937,17 +945,22 @@ void loop() {
             tx_start_ms       = millis();
 
             /* TUNE_REQUEST tylko jeśli istnieje uzasadnione ryzyko:
-             * zmiana pasma (przekaźniki w niepewnym stanie) albo
-             * poprzedni TX zakończył się złym SWR. */
-            bool need_protect = band_changed_since_tx || !last_swr_good;
+             * brak wczytanej konfiguracji dla aktualnego pasma (przekaźniki
+             * w nieznanym stanie) albo poprzedni TX zakończył się złym SWR.
+             * Gdy konfiguracja została wczytana z EEPROM, stan przekaźników
+             * jest znany — tłumienie na starcie tylko opóźniałoby nadawanie. */
+            bool need_protect = (band_changed_since_tx && !band_config_loaded)
+                    || !last_swr_good;
             if (need_protect) {
                 tune_request(true);
 #ifdef DEBUG
-                Serial.println(F("TX start (TUNE_REQUEST ON, ochrona)"));
+                Serial.print(F("TX start (TUNE_REQUEST ON, ochrona: "));
+                Serial.print(band_config_loaded ? F("poprzedni SWR") : F("brak konfiguracji"));
+                Serial.println(F(")"));
 #endif
             } else {
 #ifdef DEBUG
-                Serial.println(F("TX start (TUNE_REQUEST OFF, SWR zaufany)"));
+                Serial.println(F("TX start (TUNE_REQUEST OFF, ustawienia z EEPROM)"));
 #endif
             }
         }
@@ -992,92 +1005,110 @@ void loop() {
         }
 
 		/* --- Auto-detekcja anteny po TX start ---
-		 * Czekamy na świeży pomiar freq i stabilizację ADC (80 ms), potem:
-		 *   - dobry SWR  → nic (używamy zapamiętanego banku)
-		 *   - zły SWR    → testujemy wszystkie banki (jak TUNE), zapamiętujemy
+		 * Po AUTO_SWR_CHECK_DELAY_MS od startu TX oceniamy SWR dla
+		 * aktualnego ustawienia przekaźników (wczytanego z EEPROM
+		 * przy zmianie pasma):
+		 *   - SWR < 1.5  → nic nie robimy (szybka ścieżka, bez pomiaru freq)
+		 *   - SWR >= 1.5 → testujemy banki binu (jak TUNE), zapamiętujemy
 		 *                  zwycięzcę w last_bank_per_bin
-		 *   - brak dobrego banku → ostrzeżenie "Strojenie!" */
-        if (tx_active && !auto_load_done && freq_fresh
-            && !tune_flag && !bypass_flag && current_freq_hz > 0
-            && (millis() - tx_start_ms) >= AUTO_SWR_CHECK_DELAY_MS) {
+		 *   - brak dobrego banku → ostrzeżenie "Strojenie!" + ochrona PA */
+		if (tx_active && !auto_load_done
+				&& !tune_flag && !bypass_flag
+				&& (millis() - tx_start_ms) >= AUTO_SWR_CHECK_DELAY_MS) {
 
-            int bin = freq_to_bin(current_freq_hz);
+			if (swr < AUTO_SWR_SEARCH_THRESHOLD) {
+				/* Dobry SWR — decyzja natychmiast, bez czekania na freq. */
 #ifdef DEBUG
-            Serial.print(F("Auto-check: freq=")); Serial.print(current_freq_hz);
-            Serial.print(F(" bin="));             Serial.print(bin);
-            Serial.print(F(" swr="));             Serial.print(swr, 2);
-            Serial.print(F(" searched_ok="));
-            Serial.println((bin >= 0) ? get_searched(bin) : 0);
+				Serial.print(F("Auto-check: swr="));
+				Serial.print(swr, 2);
+				Serial.print(F(" < 1.5, t="));
+				Serial.print(millis() - tx_start_ms);
+				Serial.println(F(" ms, TUNE_REQUEST OFF"));
+#endif
+				last_swr_good     = true;
+				tune_request(false);
+				need_tune_warning = false;
+				if (freq_fresh && current_freq_hz > 0) {
+					int b = freq_to_bin(current_freq_hz);
+					if (b >= 0)
+						set_searched(b);
+				}
+				auto_load_done = true;
+			} else if (freq_fresh && current_freq_hz > 0) {
+				/* SWR >= 1.5 — do wyboru banku potrzebny bin z pomiaru freq. */
+				int bin = freq_to_bin(current_freq_hz);
+#ifdef DEBUG
+				Serial.print(F("Auto-check: freq="));
+				Serial.print(current_freq_hz);
+				Serial.print(F(" bin="));
+				Serial.print(bin);
+				Serial.print(F(" swr="));
+				Serial.print(swr, 2);
+				Serial.print(F(" t="));
+				Serial.print(millis() - tx_start_ms);
+				Serial.print(F(" ms searched_ok="));
+				Serial.println((bin >= 0) ? get_searched(bin) : 0);
 #endif
 
-            if (bin < 0) {
-                /* Poza binami — nie ma gdzie szukać. */
-                need_tune_warning = true;
-                last_swr_good     = false;
-            }
-            else if (swr < AUTO_SWR_SEARCH_THRESHOLD) {
-                /* SWR < 1.5 — wystarczająco dobry, nie szukamy. */
+				if (bin < 0) {
+					/* Poza binami — nie ma gdzie szukać. */
+					need_tune_warning = true;
+					last_swr_good     = false;
+				} else if (get_searched(bin)) {
+					/* Już szukaliśmy ten bin — nie powtarzamy. */
+					if (swr < AUTO_SWR_PROTECT_THRESHOLD) {
+						/* 1.5–3.0: akceptujemy, PA safe. */
 #ifdef DEBUG
-                Serial.println(F("Auto-check: SWR < 1.5, TUNE_REQUEST OFF"));
+						Serial.println(F("Auto-check: SWR 1.5-3.0, juz szukane, TUNE_REQUEST OFF"));
 #endif
-                last_swr_good         = true;
-                tune_request(false);
-                need_tune_warning     = false;
-                set_searched(bin);
-            }
-            else if (get_searched(bin)) {
-                /* Już szukaliśmy ten bin — nie powtarzamy. */
-                if (swr < AUTO_SWR_PROTECT_THRESHOLD) {
-                    /* 1.5–3.0: akceptujemy, PA safe. */
+						last_swr_good     = true;
+						tune_request(false);
+						need_tune_warning = false;
+					} else {
+						/* >= 3.0 mimo szukania: ostrzeżenie + ochrona. */
 #ifdef DEBUG
-                    Serial.println(F("Auto-check: SWR 1.5-3.0, juz szukane, TUNE_REQUEST OFF"));
+						Serial.println(F("Auto-check: SWR >= 3.0, juz szukane, TUNE_REQUEST ON"));
 #endif
-                    last_swr_good     = true;
-                    tune_request(false);
-                    need_tune_warning = false;
-                } else {
-                    /* ≥ 3.0 mimo szukania: ostrzeżenie + ochrona. */
+						last_swr_good     = false;
+						tune_request(true);
+						need_tune_warning = true;
+					}
+				} else {
+					/* Pierwszy raz w tym binie — szukamy banku. */
 #ifdef DEBUG
-                    Serial.println(F("Auto-check: SWR >= 3.0, juz szukane, TUNE_REQUEST ON"));
+					Serial.println(F("Auto-check: szukam banku (pierwszy raz dla tego binu)"));
 #endif
-                    last_swr_good     = false;
-                    tune_request(true);
-                    need_tune_warning = true;
-                }
-            }
-            else {
-                /* Pierwszy raz w tym binie — szukamy banku. */
-#ifdef DEBUG
-                Serial.println(F("Auto-check: szukam banku (pierwszy raz dla tego binu)"));
-#endif
-                tune_request(true);
-                atu_point_t stored;
-                float applied_swr = 99.9f;
-                bool ok = try_stored_banks(bin, &stored, &applied_swr);
-                set_searched(bin);
+					tune_request(true);
+					atu_point_t stored;
+					float applied_swr = 99.9f;
+					bool ok = try_stored_banks(bin, &stored, &applied_swr);
+					set_searched(bin);
 
-                if (ok && applied_swr < AUTO_SWR_PROTECT_THRESHOLD) {
+					if (ok && applied_swr < AUTO_SWR_PROTECT_THRESHOLD) {
 #ifdef DEBUG
-                    Serial.print(F("Auto-check: bank SWR="));
-                    Serial.print(applied_swr, 2);
-                    Serial.println(F(", TUNE_REQUEST OFF"));
+						Serial.print(F("Auto-check: bank SWR="));
+						Serial.print(applied_swr, 2);
+						Serial.print(F(", t="));
+						Serial.print(millis() - tx_start_ms);
+						Serial.println(F(" ms, TUNE_REQUEST OFF"));
 #endif
-                    last_swr_good     = true;
-                    tune_request(false);
-                    need_tune_warning = false;
-                } else {
+						last_swr_good     = true;
+						tune_request(false);
+						need_tune_warning = false;
+					} else {
 #ifdef DEBUG
-                    Serial.print(F("Auto-check: brak dobrego banku (SWR="));
-                    Serial.print(applied_swr, 2);
-                    Serial.println(F("), TUNE_REQUEST ON"));
+						Serial.print(F("Auto-check: brak dobrego banku (SWR="));
+						Serial.print(applied_swr, 2);
+						Serial.println(F("), TUNE_REQUEST ON"));
 #endif
-                    last_swr_good     = false;
-                    tune_request(true);
-                    need_tune_warning = true;
-                }
-            }
-            auto_load_done = true;
-        }
+						last_swr_good     = false;
+						tune_request(true);
+						need_tune_warning = true;
+					}
+				}
+				auto_load_done = true;
+			}
+		}
 
 
 
@@ -1201,6 +1232,7 @@ if (t22ms_flag) {
 				cap = bypass_saved_cap;
 				SW = 0xFF;
 				set_relays(ind, cap, bypass_saved_sw);
+				band_config_loaded = true; /* stan przekaźników odtworzony */
 			} else {
 				int band_bin = band_to_bin(current_band);
 				atu_point_t p;
@@ -1209,6 +1241,7 @@ if (t22ms_flag) {
 					cap = p.cp;
 					SW = 0xFF;
 					set_relays(ind, cap, p.config);
+					band_config_loaded = true;
 
 #ifdef DEBUG
 					Serial.println(F("BYPASS off po zmianie pasma: zaladowano bank 0"));
@@ -1219,6 +1252,7 @@ if (t22ms_flag) {
 					cap = 0;
 					SW = 0xFF;
 					set_relays(0, 0, CONFIG_LSCP); // było: set_relays(0, 0, 0);
+					band_config_loaded = false;
 				}
 			}
 		}
