@@ -40,4 +40,5 @@ Write-Host "Rebuild: .\build.ps1 -Clean" -ForegroundColor Cyan
 Write-Host "Upload:  .\build.ps1 -Upload" -ForegroundColor Cyan
 Write-Host ""
 
-opencode
+#opencode
+C:\Users\witol\AppData\Local\Programs\ai.opencode.desktop\OpenCode.exe
