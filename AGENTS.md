@@ -27,6 +27,7 @@ przy SWR ≥ 3.0 (patrz `git log` i nagłówek `ATU_500.ino`, wpis `2.0 WIP cd.`
 | `atu_eeprom.cpp/.h` | Zapis/odczyt ustawień i banków w EEPROM |
 | `Release/` | Katalog budowania Sloebera (makefile, obiekty, `.elf`, `.hex`) — **nie commitowany** |
 | `build.ps1` | Build / `-Clean` / `-Upload` z terminala (odtwarza HEX/EEP i podaje `avr-size`) |
+| `tools/eep_dump.py` | Analiza zrzutu EEPROM (binarny lub Intel HEX) → raport: banki = sloty anten, `last_bin`, `last_bank`, `bootcount`, walidacja |
 | `docs/notatki-deepseek.txt` | Archiwum notatek z sesji DeepSeek (zastąpione przez ten plik) |
 
 Biblioteki: `LiquidCrystal_I2C` (LCD 16x2, I2C 0x27), `Adafruit_MCP23X08` (ekspandery MCP, magistrala I2C),
@@ -143,6 +144,16 @@ Biny `0..100` to biny częstotliwościowe, `101..111` to biny Band Data
 - pomiar w auto-searchu używa `measure_swr_for(..., require_power=false)` —
   bez czekania na ≥10 W (inaczej ATU zawisłoby po zdjęciu nośnej);
   `abort_requested()` poza TUNE zwraca `adc_fwd < 50`.
+
+Podgląd zawartości EEPROM (w tym banków i `last_bank`):
+
+```powershell
+python tools\eep_dump.py Release\eeprom_backup.eep -o raport.txt
+```
+
+Skrypt sam wykrywa format (binarny / Intel HEX) i waliduje `last_bin`
+(dozwolony też bin Band Data `101+pasmo`) oraz to, czy `last_bank`
+wskazuje istniejący wpis.
 
 ## Wgrywanie na Arduino Nano (Windows 11, PowerShell)
 
