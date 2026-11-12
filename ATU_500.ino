@@ -63,6 +63,15 @@
  *   	- Band Data: wybór binu najpierw z ostatniego pomiaru częstotliwości
  *   	  zrobionego W TYM paśmie (tablica RAM), potem last_bin z EEPROM,
  *   	  na końcu pierwszy zapisany bin pasma — mniej przełączeń po QSY
+ *   2.0 WIP cd. (2026-11-12)
+ *   	- bank = slot anteny (0..2), nie kolejka FIFO. Ostatnio zmierzony
+ *   	  bank jest pamiętany per bin (RAM) i per pasmo (EEPROM 1021..1023),
+ *   	  więc powrót na pasmo wczytuje właściwy bank, a nie zawsze bank 0
+ *   	- pełne strojenie zapisuje do slotu pustego/najgorszego — nie kasuje
+ *   	  konfiguracji innej anteny (koniec przesuwania FIFO)
+ *   	- SWR >= 3.0: ochrona PA natychmiast, a po AUTO_SEARCH_MIN_TX_MS
+ *   	  ciągłej nośnej automatyczna próba pozostałych banków (zmiana
+ *   	  anteny objawia się właśnie skokiem SWR); max raz na 10 s
  */
 
 #define DEBUG
@@ -110,6 +119,11 @@ static const uint16_t IND_NH[7] PROGMEM = { 50, 100, 220, 450, 1000, 2200, 4400 
  * dłuższej nośnej (SSB, FT8, TUNE). */
 #define AUTO_SEARCH_MIN_TX_MS  400
 
+/* Odstęp między automatycznymi próbami innych banków przy SWR >= 3.0.
+ * Zapobiega cyklicznemu przełączaniu przekaźników, gdy żadna antena
+ * nie ma zapisanego dopasowania (np. przerwa w antenie). */
+#define AUTO_BANK_SEARCH_COOLDOWN_MS  10000UL
+
 #define MODE_BUTTON_PIN   A3   // przełączanie trybu wyświetlania LCD button4, prawy górny
 
 //#define SERIAL_RX_BUFFER_SIZE 16
@@ -145,6 +159,12 @@ static bool tx_active = false; /* czy nadawanie trwa */
  * -1 = nieznany. Pozwala pominąć przełączanie, gdy nic się nie zmieniło
  * (dawny auto_load_bin z 1.9: "juz ustawione, pomijam"). */
 static int  applied_bin             = -1;
+/* Bank (slot anteny) aktualnie ustawiony na przekaźnikach dla applied_bin.
+ * -1 = nieznany. Pamiętany bank pozwala po QSY wrócić do konfiguracji
+ * tej samej anteny, a nie do banku 0 (inna antena). */
+static int8_t applied_bank          = -1;
+/* Czas ostatniej automatycznej próby innych banków przy SWR >= 3.0. */
+static unsigned long last_bank_search_ms = 0;
 static bool band_changed_since_tx  = true;   /* pierwszy TX po starcie = traktuj jak zmianę */
 static bool band_config_loaded     = false;  /* czy po zmianie pasma wczytano ustawienia z EEPROM */
 static bool freq_fresh = false; /* czy freq zmierzona od początku TX */
@@ -242,7 +262,9 @@ static int band_first_stored_freq_bin(uint8_t band_idx) {
 	for (uint16_t k = 0; k < count; k++) {
 		uint16_t bin_global = base + k;
 		atu_point_t p;
-		if (eeprom_bin_read((uint8_t) bin_global, 0, &p)) {
+		if (eeprom_bin_read((uint8_t) bin_global, 0, &p)
+				|| eeprom_bin_read((uint8_t) bin_global, 1, &p)
+				|| eeprom_bin_read((uint8_t) bin_global, 2, &p)) {
 			return bin_global;
 		}
 	}
@@ -273,17 +295,82 @@ int freq_to_bin(uint32_t freq_hz) {
 	return -1;
 }
 
-/* Indeks pasma (BAND_BINS[] = kod Band Data) dla globalnego binu freq.
- * Zwraca -1, gdy bin poza wszystkimi pasmami. */
+/* Indeks pasma (BAND_BINS[] = kod Band Data) dla dowolnego binu.
+ * Biny fallback (101..111) mapują się wprost na swoje pasmo.
+ * Zwraca -1, gdy bin poza zakresem. */
 static int bin_band(int bin) {
-	if (bin < 0 || bin >= TOTAL_FREQ_BINS)
+	if (bin < 0 || bin >= TOTAL_BINS)
 		return -1;
+	if (bin >= TOTAL_FREQ_BINS)
+		return bin - TOTAL_FREQ_BINS;	/* bin Band Data 101..111 */
 	for (uint8_t i = 0; i < BAND_BINS_N; i++) {
 		const band_bins_t *b = &BAND_BINS[i];
 		uint16_t base = pgm_read_word(&b->base);
 		uint16_t count = pgm_read_word(&b->count);
 		if (bin >= (int) base && bin < (int) (base + count))
 			return i;
+	}
+	return -1;
+}
+
+/* Wczytaj konfigurację binu. Kolejność:
+ *   1) bank zapamiętany w RAM (ostatnio zaakceptowany przy nadawaniu),
+ *   2) bank zapisany dla pasma w EEPROM (przetrwa restart),
+ *   3) pierwszy ważny bank (0, 1, 2).
+ * Zwraca true, gdy wpis istnieje; *bank_out = numer banku. */
+static bool load_bin_bank(uint8_t bin, atu_point_t *pt, uint8_t *bank_out)
+{
+	uint8_t b = get_last_bank(bin);
+	if (b < 3 && eeprom_bin_read(bin, b, pt)) {
+		if (bank_out)
+			*bank_out = b;
+		return true;
+	}
+
+	int band = bin_band(bin);
+	if (band >= 0) {
+		int eb = eeprom_get_last_bank((uint8_t) band);
+		if (eb >= 0 && eb < 3 && eeprom_bin_read(bin, (uint8_t) eb, pt)) {
+			set_last_bank(bin, (uint8_t) eb);
+			if (bank_out)
+				*bank_out = (uint8_t) eb;
+			return true;
+		}
+	}
+
+	for (b = 0; b < 3; b++) {
+		if (eeprom_bin_read(bin, b, pt)) {
+			if (bank_out)
+				*bank_out = b;
+			return true;
+		}
+	}
+	return false;
+}
+
+/* Zapamiętaj bank jako aktualnie używany: RAM (per bin) + EEPROM
+ * (per pasmo: bank i bin). EEPROM.update pisze tylko przy zmianie. */
+static void remember_bank(int bin, uint8_t bank)
+{
+	if (bin < 0 || bin >= TOTAL_BINS || bank > 2)
+		return;
+	set_last_bank((uint8_t) bin, bank);
+	int band = bin_band(bin);
+	if (band >= 0) {
+		eeprom_set_last_bank((uint8_t) band, bank);
+		eeprom_set_last_bin((uint8_t) band, bin);
+	}
+}
+
+/* Pierwszy pusty slot (antenowy) w binie; -1, gdy wszystkie trzy zajęte. */
+static int find_empty_bank(int bin)
+{
+	if (bin < 0 || bin >= TOTAL_BINS)
+		return -1;
+	for (uint8_t b = 0; b < 3; b++) {
+		atu_point_t p;
+		if (!eeprom_bin_read((uint8_t) bin, b, &p))
+			return (int) b;
 	}
 	return -1;
 }
@@ -510,8 +597,11 @@ int16_t read_rl(uint16_t adc_fwd_in, uint16_t adc_rev_in, float *rl_db_out,
 }
 
 bool abort_requested(void) {
+	/* Poza ręcznym TUNE (auto-szukanie banków przy nadawaniu) przerywamy,
+	 * gdy zniknie nośna — inaczej power_ok() czekałby w pętli na moc,
+	 * której już nie ma. */
 	if (!tune_flag)
-		return false;
+		return (adc_fwd < 50);
 	if (tune_abort_flag)
 		return true;
 
@@ -616,11 +706,14 @@ void hw_init(void) {
 	hw.delay_ms = delay_ms;
 }
 /* Zmierz SWR dla danego ustawienia przekaźników.
- * Wymaga obecności sygnału (power_ok()). Zwraca false, jeśli nie da się
- * zmierzyć (brak RF albo odczyt niepoprawny). */
+ * require_power = true  → czekaj na moc w zakresie strojenia (power_ok),
+ * require_power = false → tylko sprawdź, czy jest sygnał (auto-szukanie
+ *                         banków przy nadawaniu; SWR z surowych ADC jest
+ *                         poprawny przy dowolnej mocy powyżej progu ADC).
+ * Zwraca false, jeśli nie da się zmierzyć (brak RF albo odczyt niepoprawny). */
 
 static bool measure_swr_for(uint8_t ls, uint8_t cp, uint8_t cfg,
-		float *swr_out) {
+		float *swr_out, bool require_power) {
 	set_relays(ls, cp, cfg);
 	delay(120); /* było 50 — ALC w PA potrzebuje czasu */
 
@@ -628,8 +721,13 @@ static bool measure_swr_for(uint8_t ls, uint8_t cp, uint8_t cfg,
 	for (int i = 0; i < 5; i++) {
 		uint16_t fwd = 0, rev = 0;
 		sample_fwd_ref(&fwd, &rev);
-		if (!power_ok())
+		if (require_power) {
+			if (!power_ok())
+				return false;
+		} else if (abort_requested()) {
+			/* Zniknęła nośna w trakcie pomiaru. */
 			return false;
+		}
 
 		float rl_db_val = 0.0f;
 		float swr_val = 99.9f;
@@ -654,26 +752,48 @@ static bool measure_swr_for(uint8_t ls, uint8_t cp, uint8_t cfg,
 	return true;
 }
 
+/* Wynik przeglądu banków w binie — potrzebny do wyboru slotu przy
+ * pełnym strojeniu (nadpisz pusty/najgorszy, nie ruszaj dobrych). */
+typedef struct {
+	bool   any;			/* co najmniej jeden zmierzony bank */
+	int8_t best_bank;	/* najlepszy zmierzony bank, -1 = brak */
+	int8_t worst_bank;	/* najgorszy zmierzony bank, -1 = brak */
+	int8_t empty_bank;	/* pierwszy pusty slot, -1 = brak */
+} bank_search_t;
+
 /* Testuje wszystkie banki w binie, wybiera najlepszy i ZAWSZE go stosuje.
  * Zwraca true, gdy jakikolwiek bank istnieje.
- * SWR zwycięzcy w *swr_out (do decyzji o ostrzeżeniu "Strojenie!"). */
-
-static bool try_stored_banks(int bin, atu_point_t *best_out, float *swr_out) {
+ * SWR zwycięzcy w *swr_out (do decyzji o ostrzeżeniu "Strojenie!").
+ * Zapamiętanie banku robi wywołujący — tylko po akceptacji SWR. */
+static bool try_stored_banks(int bin, atu_point_t *best_out, float *swr_out,
+		bank_search_t *search_out, bool require_power) {
 	if (bin < 0 || bin >= TOTAL_BINS)
 		return false;
 
+	if (search_out) {
+		search_out->any = false;
+		search_out->best_bank = -1;
+		search_out->worst_bank = -1;
+		search_out->empty_bank = -1;
+	}
+
 	float best_swr = 99.9f;
+	float worst_swr = -1.0f;
 	atu_point_t best_pt = { 0, 0, 0, 0 };
 	int best_bank = -1;
+	int worst_bank = -1;
 	bool found = false;
 
 	for (uint8_t bank = 0; bank < 3; bank++) {
 		atu_point_t p;
-		if (!eeprom_bin_read(bin, bank, &p))
+		if (!eeprom_bin_read(bin, bank, &p)) {
+			if (search_out && search_out->empty_bank < 0)
+				search_out->empty_bank = (int8_t) bank;
 			continue;
+		}
 
 		float swr_meas;
-		if (!measure_swr_for(p.ls, p.cp, p.config, &swr_meas))
+		if (!measure_swr_for(p.ls, p.cp, p.config, &swr_meas, require_power))
 			continue;
 
 #ifdef DEBUG
@@ -696,6 +816,10 @@ static bool try_stored_banks(int bin, atu_point_t *best_out, float *swr_out) {
 			best_pt = p;
 			best_bank = bank;
 		}
+		if (swr_meas > worst_swr) {
+			worst_swr = swr_meas;
+			worst_bank = bank;
+		}
 		found = true;
 	}
 
@@ -707,10 +831,15 @@ static bool try_stored_banks(int bin, atu_point_t *best_out, float *swr_out) {
 	set_relays(best_pt.ls, best_pt.cp, best_pt.config);
 	ind = best_pt.ls;
 	cap = best_pt.cp;
-    set_last_bank((uint8_t)bin, (uint8_t)best_bank);
+
+	if (search_out) {
+		search_out->any = true;
+		search_out->best_bank = (int8_t) best_bank;
+		search_out->worst_bank = (int8_t) worst_bank;
+	}
 
 #ifdef DEBUG
-	Serial.print(F("Zapamietano bank "));
+	Serial.print(F("Najlepszy bank "));
 	Serial.print(best_bank);
 	Serial.print(F(" dla binu "));
 	Serial.print(bin);
@@ -726,6 +855,41 @@ static bool try_stored_banks(int bin, atu_point_t *best_out, float *swr_out) {
 	if (swr_out)
 		*swr_out = best_swr;
 	return true;
+}
+
+/* Automatyczne szukanie banków (slotów anten) w binie podczas nadawania.
+ * Przełącza przekaźniki na najlepszy zmierzony bank i zapamiętuje go,
+ * jeśli SWR < AUTO_SWR_PROTECT_THRESHOLD. Zwraca true, gdy można zdjąć
+ * ochronę PA (TUNE_REQUEST OFF). */
+static bool auto_search_banks(int bin)
+{
+	atu_point_t stored;
+	float applied_swr = 99.9f;
+	bank_search_t bs;
+	bool ok = try_stored_banks(bin, &stored, &applied_swr, &bs, false);
+	set_searched(bin);
+	applied_bin = bin;
+	last_bank_search_ms = millis();
+
+	if (ok && applied_swr < AUTO_SWR_PROTECT_THRESHOLD) {
+		applied_bank = (int8_t) bs.best_bank;
+		remember_bank(bin, (uint8_t) bs.best_bank);
+#ifdef DEBUG
+		Serial.print(F("Auto-search: bank "));
+		Serial.print(bs.best_bank);
+		Serial.print(F(" SWR="));
+		Serial.println(applied_swr, 2);
+#endif
+		return true;
+	}
+
+	applied_bank = -1;
+#ifdef DEBUG
+	Serial.print(F("Auto-search: brak dobrego banku (SWR="));
+	Serial.print(applied_swr, 2);
+	Serial.println(F(")"));
+#endif
+	return false;
 }
 
 /* =========================================================================
@@ -861,21 +1025,6 @@ static bool freq_update(void) {
 	return false;
 }
 
-/* Znajdź pierwszy niepusty bin w obrębie pasma (indeks band_bins_t). */
-static int band_first_stored_bin(uint8_t band_table_idx) {
-	if (band_table_idx >= BAND_BINS_N)
-		return -1;
-	const band_bins_t *b = &BAND_BINS[band_table_idx];
-	uint16_t count = pgm_read_word(&b->count);
-	uint16_t base = pgm_read_word(&b->base);
-	for (uint16_t k = 0; k < count; k++) {
-		atu_point_t p;
-		if (eeprom_bin_read(base + k, 0, &p))
-			return base + k;
-	}
-	return -1;
-}
-
 void loop() {
 	/* --- Band Data --- */
 
@@ -898,13 +1047,14 @@ void loop() {
 				int bin = -1;
 				bool from_freq = false;
 				atu_point_t p;
+				uint8_t bank = 0;
 				bool have = false;
 
 				/* 1) ostatni bin zmierzony W TYM paśmie (RAM) — trafia
 				 * w częstotliwość, na której faktycznie pracowaliśmy */
 				int b = (current_band < BAND_BINS_N) ?
 						last_band_freq_bin[current_band] : -1;
-				if (b >= 0 && eeprom_bin_read((uint8_t) b, 0, &p)) {
+				if (b >= 0 && load_bin_bank((uint8_t) b, &p, &bank)) {
 					bin = b;
 					from_freq = true;
 					have = true;
@@ -912,7 +1062,8 @@ void loop() {
 				/* 2) ostatnio używany bin tego pasma (EEPROM) */
 				if (!have) {
 					b = eeprom_get_last_bin(current_band);
-					if (b >= 0 && eeprom_bin_read((uint8_t) b, 0, &p)) {
+					if (b >= 0 && bin_band(b) == (int) current_band
+							&& load_bin_bank((uint8_t) b, &p, &bank)) {
 						bin = b;
 						have = true;
 					}
@@ -920,7 +1071,7 @@ void loop() {
 				/* 3) pierwszy zapisany bin częstotliwościowy tego pasma */
 				if (!have) {
 					b = band_first_stored_freq_bin(current_band);
-					if (b >= 0 && eeprom_bin_read((uint8_t) b, 0, &p)) {
+					if (b >= 0 && load_bin_bank((uint8_t) b, &p, &bank)) {
 						bin = b;
 						have = true;
 					}
@@ -934,11 +1085,17 @@ void loop() {
 					 * tłumić pierwszej transmisji (ochrona PA). */
 					band_config_loaded = true;
 					applied_bin = bin;
+					applied_bank = (int8_t) bank;
+					/* Utrwal bin+bank pasma — po restarcie wrócimy do
+					 * konfiguracji tej samej anteny. */
+					remember_bank(bin, bank);
 #ifdef DEBUG
 					Serial.print(F("Band Data: pasmo "));
 					Serial.print(current_band);
 					Serial.print(F(" -> bin "));
 					Serial.print(bin);
+					Serial.print(F(" bank "));
+					Serial.print(bank);
 					Serial.print(F(" (Ls="));
 					Serial.print(p.ls);
 					Serial.print(F(" Cp="));
@@ -950,6 +1107,7 @@ void loop() {
 #endif
 				} else {
 					applied_bin = -1; /* brak wpisu — stan nieznany */
+					applied_bank = -1;
 #ifdef DEBUG
 					Serial.print(F("Band Data: pasmo "));
 					Serial.print(current_band);
@@ -1081,11 +1239,14 @@ void loop() {
 
 		/* --- Auto-detekcja anteny po TX start ---
 		 * Po AUTO_SWR_CHECK_DELAY_MS od startu TX:
-		 *   1) znamy freq i bin różni się od ustawionego → wczytaj bank 0
-		 *      z EEPROM (~30 ms — jak auto_load_bin w wersji 1.9),
+		 *   1) znamy freq i bin różni się od ustawionego → wczytaj
+		 *      konfigurację z banku zapamiętanego dla tej anteny
+		 *      (~30 ms — jak auto_load_bin w wersji 1.9),
 		 *   2) oceń SWR:
 		 *        < 1.5  → nic nie rób (szybka ścieżka),
-		 *        >= 3.0 → natychmiast tłumik + "Strojenie!",
+		 *        >= 3.0 → natychmiast tłumik + "Strojenie!", a po
+		 *                 AUTO_SEARCH_MIN_TX_MS ciągłej nośnej próba
+		 *                 pozostałych banków (zmiana anteny),
 		 *        1.5–3.0 → szukaj banku tylko na długiej nośnej
 		 *        (AUTO_SEARCH_MIN_TX_MS), żeby nie blokować kluczowania CW.
 		 * Pomiar przy fwd < 50 (SWR nieoznaczony) ignorujemy — nie zmieniamy
@@ -1098,11 +1259,14 @@ void loop() {
 			int  bin       = have_freq ? freq_to_bin(current_freq_hz) : -1;
 			bool relays_changed = false;
 
-			/* 1) Szybkie wczytanie banku 0 dla zmierzonego binu.
+			/* 1) Szybkie wczytanie konfiguracji dla zmierzonego binu.
+			 * Bank wybiera load_bin_bank(): ostatnio zaakceptowany dla
+			 * tego binu/pasma, nie zawsze bank 0 (inna antena).
 			 * Gdy konfiguracja już jest ustawiona, nic nie klikamy. */
 			if (have_freq && bin >= 0 && bin != applied_bin) {
 				atu_point_t p;
-				if (eeprom_bin_read((uint8_t) bin, 0, &p)) {
+				uint8_t bank = 0;
+				if (load_bin_bank((uint8_t) bin, &p, &bank)) {
 					if (p.ls != ind || p.cp != cap || p.config != SW) {
 						tune_request(true);
 						set_relays(p.ls, p.cp, p.config);
@@ -1111,16 +1275,20 @@ void loop() {
 						ind = p.ls;
 						cap = p.cp;
 						relays_changed = true;
-#ifdef DEBUG
-						Serial.print(F("Auto-load: bin="));
-						Serial.print(bin);
-						Serial.print(F(" -> Ls="));
-						Serial.print(p.ls);
-						Serial.print(F(" Cp="));
-						Serial.println(p.cp);
-#endif
 					}
 					applied_bin = bin;
+					applied_bank = (int8_t) bank;
+					remember_bank(bin, bank);
+#ifdef DEBUG
+					Serial.print(F("Auto-load: bin="));
+					Serial.print(bin);
+					Serial.print(F(" bank="));
+					Serial.print(bank);
+					Serial.print(F(" -> Ls="));
+					Serial.print(p.ls);
+					Serial.print(F(" Cp="));
+					Serial.println(p.cp);
+#endif
 				}
 			}
 
@@ -1143,17 +1311,35 @@ void loop() {
 					set_searched(bin);
 				auto_load_done = true;
 			} else if (swr >= AUTO_SWR_PROTECT_THRESHOLD) {
-				/* >= 3.0 — ochrona natychmiast, bez czekania na szukanie. */
-#ifdef DEBUG
-				Serial.print(F("Auto-check: swr="));
-				Serial.print(swr, 2);
-				Serial.print(F(" >= 3.0, t="));
-				Serial.print(millis() - tx_start_ms);
-				Serial.println(F(" ms, ochrona PA"));
-#endif
+				/* >= 3.0 — ochrona PA natychmiast. */
 				tune_request(true);
 				need_tune_warning = true;
-				auto_load_done = true;
+
+				/* Zmiana anteny objawia się skokiem SWR. Jeśli nośna
+				 * trwa dość długo i nie próbowaliśmy tego niedawno,
+				 * sprawdź pozostałe banki (sloty anten) w tym binie.
+				 * auto_load_done dopiero po próbie — gdy brak pomiaru
+				 * freq, czekamy na kolejny tick. */
+				if (bin >= 0
+						&& (millis() - tx_start_ms) >= AUTO_SEARCH_MIN_TX_MS
+						&& (last_bank_search_ms == 0
+								|| (millis() - last_bank_search_ms)
+										>= AUTO_BANK_SEARCH_COOLDOWN_MS)) {
+#ifdef DEBUG
+					Serial.print(F("Auto-check: swr="));
+					Serial.print(swr, 2);
+					Serial.print(F(" >= 3.0, t="));
+					Serial.print(millis() - tx_start_ms);
+					Serial.print(F(" ms, szukam innej anteny (bin="));
+					Serial.print(bin);
+					Serial.println(F(")"));
+#endif
+					if (auto_search_banks(bin)) {
+						tune_request(false);
+						need_tune_warning = false;
+					}
+					auto_load_done = true;
+				}
 			} else if (!have_freq) {
 				/* 1.5–3.0, ale brak pomiaru freq — nie znamy binu, czekamy. */
 			} else if (bin < 0) {
@@ -1196,28 +1382,10 @@ void loop() {
 				Serial.println(F(" ms, szukam banku"));
 #endif
 				tune_request(true);
-				atu_point_t stored;
-				float applied_swr = 99.9f;
-				bool ok = try_stored_banks(bin, &stored, &applied_swr);
-				set_searched(bin);
-				applied_bin = bin;
-
-				if (ok && applied_swr < AUTO_SWR_PROTECT_THRESHOLD) {
-#ifdef DEBUG
-					Serial.print(F("Auto-check: bank SWR="));
-					Serial.print(applied_swr, 2);
-					Serial.print(F(", t="));
-					Serial.print(millis() - tx_start_ms);
-					Serial.println(F(" ms, TUNE_REQUEST OFF"));
-#endif
+				if (auto_search_banks(bin)) {
 					tune_request(false);
 					need_tune_warning = false;
 				} else {
-#ifdef DEBUG
-					Serial.print(F("Auto-check: brak dobrego banku (SWR="));
-					Serial.print(applied_swr, 2);
-					Serial.println(F("), TUNE_REQUEST ON"));
-#endif
 					tune_request(true);
 					need_tune_warning = true;
 				}
@@ -1247,13 +1415,18 @@ if (czas - czas_250ms > CZAS_250MS) {
 if (t22ms_flag) {
 
     if (tune_flag) {
-        byte tune_band = current_band;
         int  freq_bin  = freq_to_bin(current_freq_hz);
         int  band_bin  = band_to_bin(current_band);
         int  used_bin  = -1;
+        int  used_bank = -1;
 
         atu_point_t stored;
         bool from_bank = false;
+        bank_search_t fs, bs;
+        memset(&fs, 0, sizeof(fs));
+        memset(&bs, 0, sizeof(bs));
+        fs.best_bank = fs.worst_bank = fs.empty_bank = -1;
+        bs.best_bank = bs.worst_bank = bs.empty_bank = -1;
 
         /* TUNE_REQUEST aktywny przez cały czas strojenia. */
         tune_request(true);
@@ -1261,37 +1434,66 @@ if (t22ms_flag) {
         /* 1) bin częstotliwościowy */
         if (!force_tune_flag && freq_bin >= 0) {
             float stored_swr = 99.9f;
-            if (try_stored_banks(freq_bin, &stored, &stored_swr)
+            if (try_stored_banks(freq_bin, &stored, &stored_swr, &fs, true)
                 && stored_swr <= ATU_BANK_ACCEPT_SWR) {
                 from_bank = true;
                 used_bin  = freq_bin;
+                used_bank = fs.best_bank;
             }
         }
         /* 2) fallback: band bin */
         if (!from_bank && !force_tune_flag && band_bin >= 0) {
             float stored_swr = 99.9f;
-            if (try_stored_banks(band_bin, &stored, &stored_swr)
+            if (try_stored_banks(band_bin, &stored, &stored_swr, &bs, true)
                 && stored_swr <= ATU_BANK_ACCEPT_SWR) {
                 from_bank = true;
                 used_bin  = band_bin;
+                used_bank = bs.best_bank;
             }
         }
 
         if (from_bank) {
+            if (used_bank < 0)
+                used_bank = 0;
 #ifdef DEBUG
-            Serial.print(F("Zastosowano bank z binu "));
+            Serial.print(F("Zastosowano bank "));
+            Serial.print(used_bank);
+            Serial.print(F(" z binu "));
             Serial.print(used_bin);
             Serial.print(F(": Ls="));  Serial.print(stored.ls);
             Serial.print(F(" Cp="));   Serial.print(stored.cp);
             Serial.print(F(" cfg="));  Serial.println(stored.config);
 #endif
             /* Bank znaleziony z SWR ≤ ATU_BANK_ACCEPT_SWR (1.5) — zaufany. */
-            if (used_bin >= 0 && used_bin < TOTAL_BINS)
+            if (used_bin >= 0 && used_bin < TOTAL_BINS) {
                 set_searched(used_bin);
-            applied_bin = used_bin;
+                remember_bank(used_bin, (uint8_t) used_bank);
+            }
+            applied_bin  = used_bin;
+            applied_bank = (int8_t) used_bank;
             tune_flag = false;
         } else {
-            /* Pełne strojenie. */
+            /* Pełne strojenie.
+             * Slot zapisu: pusty → najgorszy zmierzony → 0.
+             * Nie przesuwamy banków (koniec FIFO) — inaczej strojenie
+             * jednej anteny kasowałoby konfigurację innej. */
+            int save_bin = (freq_bin >= 0) ? freq_bin : band_bin;
+            int slot = -1;
+            if (save_bin >= 0) {
+                if (save_bin == freq_bin && fs.any)
+                    slot = (fs.empty_bank >= 0) ? fs.empty_bank : fs.worst_bank;
+                else if (save_bin == band_bin && bs.any)
+                    slot = (bs.empty_bank >= 0) ? bs.empty_bank : bs.worst_bank;
+                if (slot < 0)
+                    slot = find_empty_bank(save_bin);
+                /* Wszystkie sloty zajęte: nadpisz slot bieżącej anteny
+                 * (jeśli znamy), a nie zawsze bank 0. */
+                if (slot < 0 && applied_bin == save_bin && applied_bank >= 0)
+                    slot = applied_bank;
+                if (slot < 0)
+                    slot = 0;
+            }
+
             ind = 0;
             cap = 0;
             set_relays(0, 0, CONFIG_LSCP);
@@ -1302,13 +1504,22 @@ if (t22ms_flag) {
 				ind = tres.best.ls;
 				cap = tres.best.cp;
 
-				int save_bin = (freq_bin >= 0) ? freq_bin : band_bin;
 				if (save_bin >= 0) {
-					eeprom_save_bin(save_bin, &tres.best);
-					eeprom_set_last_bin(tune_band, save_bin);
+					eeprom_bin_write((uint8_t) save_bin, (uint8_t) slot,
+							&tres.best);
+					/* Utrwal bin+bank — po powrocie na pasmo ATU
+					 * wczyta ten sam slot (ta sama antena). */
+					remember_bank(save_bin, (uint8_t) slot);
 					set_searched(save_bin); /* TUNE zrobił search */
 				}
-				applied_bin = save_bin;
+				applied_bin  = save_bin;
+				applied_bank = (save_bin >= 0) ? (int8_t) slot : -1;
+#ifdef DEBUG
+				Serial.print(F("TUNE zapis: bin="));
+				Serial.print(save_bin);
+				Serial.print(F(" bank="));
+				Serial.println(slot);
+#endif
 			}
 
 
@@ -1339,10 +1550,11 @@ if (t22ms_flag) {
 			ind = 0;
 			cap = 0;
 			applied_bin = -1; /* przekaźniki OFF — żaden bank nie jest ustawiony */
+			applied_bank = -1;
 		} else {
 			/* Wyjście z BYPASS.
 			 * - jeśli pasmo się nie zmieniło: przywróć zapamiętany stan
-			 * - jeśli pasmo się zmieniło: załaduj bank 0 z EEPROM dla
+			 * - jeśli pasmo się zmieniło: załaduj konfigurację dla
 			 *   NOWEGO pasma (stary zapis dotyczył innego pasma) */
 			if (current_band == bypass_saved_band) {
 				ind = bypass_saved_ind;
@@ -1351,19 +1563,25 @@ if (t22ms_flag) {
 				set_relays(ind, cap, bypass_saved_sw);
 				band_config_loaded = true; /* stan przekaźników odtworzony */
 				applied_bin = -1; /* nie wiemy, z którego binu — sprawdź przy TX */
+				applied_bank = -1;
 			} else {
 				int band_bin = band_to_bin(current_band);
 				atu_point_t p;
-				if (band_bin >= 0 && eeprom_bin_read(band_bin, 0, &p)) {
+				uint8_t bank = 0;
+				if (band_bin >= 0
+						&& load_bin_bank((uint8_t) band_bin, &p, &bank)) {
 					ind = p.ls;
 					cap = p.cp;
 					SW = 0xFF;
 					set_relays(ind, cap, p.config);
 					band_config_loaded = true;
-					applied_bin = -1; /* bank pasma ≠ bank binu — sprawdź przy TX */
+					applied_bin = band_bin;
+					applied_bank = (int8_t) bank;
+					remember_bank(band_bin, bank);
 
 #ifdef DEBUG
-					Serial.println(F("BYPASS off po zmianie pasma: zaladowano bank 0"));
+					Serial.print(F("BYPASS off po zmianie pasma: bank "));
+					Serial.println(bank);
 #endif
 				} else {
 					/* Brak wpisu — pozostaw wyłączone */
@@ -1372,6 +1590,8 @@ if (t22ms_flag) {
 					SW = 0xFF;
 					set_relays(0, 0, CONFIG_LSCP); // było: set_relays(0, 0, 0);
 					band_config_loaded = false;
+					applied_bin = -1;
+					applied_bank = -1;
 				}
 			}
 		}
@@ -1676,18 +1896,27 @@ if (display_mode == 0) {
 	else
 		print_ls_uh(ls_nh);
 } else {
+	/* 6 znaków: bin + slot anteny (bank), np. "   #2b1", " #100b1".
+	 * Slot '-', gdy bank nieznany (np. po BYPASS). */
 	int bin = freq_to_bin(current_freq_hz);
 	if (bin < 0) {
-		lcd.print(F("      "));
-	} else if (bin < 10) {
-		lcd.print(F("   #"));
-		lcd.print(bin);
-	} else if (bin < 100) {
-		lcd.print(F("  #"));
-		lcd.print(bin);
+		lcd.print(F("  ----"));
 	} else {
-		lcd.print(F(" #"));
-		lcd.print(bin);
+		char buf[7];
+		int n = 6;
+		buf[n] = '\0';
+		buf[--n] = (applied_bank >= 0) ?
+				(char) ('0' + applied_bank) : '-';
+		buf[--n] = 'b';
+		int v = bin;
+		do {
+			buf[--n] = (char) ('0' + v % 10);
+			v /= 10;
+		} while (v > 0);
+		buf[--n] = '#';
+		while (n > 0)
+			buf[--n] = ' ';
+		lcd.print(buf);
 	}
 }
 }

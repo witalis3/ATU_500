@@ -13,7 +13,9 @@ oraz algorytmem strojenia K6JCA. Kod w C++ pod AVR, budowany przez **Sloeber** (
 - **Programator:** Atmel STK500
 - **Sloeber:** `D:\Sloeber443`, Arduino AVR core `1.8.6`
 
-**Stan:** 2.0 WIP — przebudowa trybu AUTO (patrz `git log`, wpis wersji w nagłówku `.ino` kończy się na 1.9).
+**Stan:** 2.0 WIP — przebudowa trybu AUTO: **bank = slot anteny** (0..2),
+zapamiętywanie banku per pasmo w EEPROM, automatyczne szukanie innej anteny
+przy SWR ≥ 3.0 (patrz `git log` i nagłówek `ATU_500.ino`, wpis `2.0 WIP cd.`).
 
 ## Struktura plików
 
@@ -81,15 +83,16 @@ $env:PATH = "D:\Sloeber443\arduinoPlugin\packages\arduino\tools\avr-gcc\7.3.0-at
 avr-size -C --mcu=atmega328p Release/ATU_500.elf
 ```
 
-### Aktualny stan pamięci (build z 2026-11-11)
+### Aktualny stan pamięci (build z 2026-11-12)
 
 ```
-Program:   26298 B (80.3% Full)
-Data:        608 B (29.7% Full)   <-- było 1649 B (80.5%) przed optymalizacją
+Program:   27602 B (84.2% Full)   <-- 26298 B przed 2.0 WIP cd.
+Data:        614 B (30.0% Full)   <-- było 1649 B (80.5%) przed optymalizacją
 ```
 
-Zapas na stos: ~1450 B. Wcześniejsze restarty (przy 80.5%) były najprawdopodobniej
-przepełnieniem stosu — po optymalizacji ten powód powinien zniknąć.
+Zapas na stos: ~1430 B. Wcześniejsze restarty (przy 80.5%) były najprawdopodobniej
+przepełnieniem stosu — po optymalizacji ten powód powinien zniknąć. Wzrost flash
+o ~1,3 kB w 2.0 WIP cd. to głównie napisy `DEBUG` (auto-check / auto-search).
 
 **Skąd wzięła się oszczędność (nie powtarzaj tych błędów):**
 - `BAND_BINS[]`, `CAP_PF[]`, `IND_NH[]` → `PROGMEM` + `pgm_read_*` (−162 B).
@@ -101,6 +104,45 @@ przepełnieniem stosu — po optymalizacji ten powód powinien zniknąć.
   w szkicu ich nie obejmuje. Nie zrobiono: zysk 80 B nie był wart ryzyka.
 
 Progi alarmowe: `Data` > 75% (1536 B) traktuj jako powód do natychmiastowej optymalizacji.
+
+## EEPROM i banki (2.0)
+
+**Bank = slot anteny** (0, 1, 2), a nie historia FIFO. Trzy anteny mogą mieć
+zapamiętane własne ustawienia Ls/Cp/config w tym samym binie. Pełne strojenie
+**nie przesuwa** banków — pisze do slotu pustego, potem najgorszego zmierzonego,
+potem do slotu bieżącej anteny (`applied_bank`), a dopiero na końcu do 0.
+
+Mapa EEPROM (`atu_eeprom.h`):
+
+| Adresy | Rozmiar | Zawartość |
+|---|---|---|
+| `0..1007` | 1008 B | 112 binów × 3 banki × 3 B (cfg/Ls/Cp); adres = `bin*9 + bank*3` |
+| `1008..1018` | 11 B | `last_bin` per pasmo (`BAND_160..BAND_6`), `0xFF` = brak |
+| `1019..1020` | 2 B | `bootcount` (uint16) |
+| `1021..1023` | 3 B | `last_bank` per pasmo — 2 bity/pasmo, `3` = brak (`eeprom_get_last_bank`) |
+
+Biny `0..100` to biny częstotliwościowe, `101..111` to biny Band Data
+(`bin_band()` mapuje je wprost na pasmo). Wszystkie zapisy idą przez
+`EEPROM.update()` — zmiana wartości tylko przy różnicy.
+
+**Wybór banku przy wczytaniu** (`load_bin_bank()`):
+1. bank zapamiętany w RAM dla tego binu (ostatnio zaakceptowany przy TX),
+2. `last_bank` pasma z EEPROM (przetrwa restart),
+3. pierwszy ważny bank (0→1→2).
+
+**Zapamiętywanie** (`remember_bank(bin, bank)`): RAM per bin + EEPROM
+`last_bank`/`last_bin` per pasmo. Wywoływane tylko po akceptacji SWR
+(TUNE, auto-load, auto-search, BYPASS).
+
+**Auto-szukanie przy SWR ≥ 3.0** (stałe w `ATU_500.ino`):
+- ochrona PA (`tune_request(true)` + „Strojenie!") działa natychmiast,
+- próba innych banków dopiero po `AUTO_SEARCH_MIN_TX_MS` (400 ms) ciągłej
+  nośnej — krótkie elementy CW nie są blokowane,
+- nie częściej niż co `AUTO_BANK_SEARCH_COOLDOWN_MS` (10 000 ms);
+  `last_bank_search_ms == 0` omija cooldown przy pierwszej próbie,
+- pomiar w auto-searchu używa `measure_swr_for(..., require_power=false)` —
+  bez czekania na ≥10 W (inaczej ATU zawisłoby po zdjęciu nośnej);
+  `abort_requested()` poza TUNE zwraca `adc_fwd < 50`.
 
 ## Wgrywanie na Arduino Nano (Windows 11, PowerShell)
 
