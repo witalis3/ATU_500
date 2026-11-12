@@ -72,6 +72,11 @@
  *   	- SWR >= 3.0: ochrona PA natychmiast, a po AUTO_SEARCH_MIN_TX_MS
  *   	  ciągłej nośnej automatyczna próba pozostałych banków (zmiana
  *   	  anteny objawia się właśnie skokiem SWR); max raz na 10 s
+ *   2.0 WIP cd.2 (2026-11-12)
+ *   	- Ls bit 7 = przekaźnik BEZ cewki (kawałek drutu). Zawsze wyłączony:
+ *   	  max_ls = 0x7F na 160/80/60 m (mniej przeszukiwania), maska w
+ *   	  set_relays() i przy odczycie EEPROM (stare wpisy z bitem 7 są
+ *   	  bezpieczne — pomiar jak dla bitu wyzerowanego)
  */
 
 #define DEBUG
@@ -533,12 +538,15 @@ uint16_t readADC_Filtered(uint8_t pin) {
  * ========================================================================= */
 
 bool set_relays(uint8_t ls, uint8_t cp, uint8_t config) {
+	/* Bit 7 Ls to przekaźnik bez cewki (drut) — nie ma tam indukcyjności,
+	 * więc nigdy go nie załączamy. Maska chroni też stare wpisy EEPROM. */
+	ls &= 0x7F;
 	set_sw(config);
 	if (L_invert == 0) {
 		mcp_l.writeGPIO(ls);
 		mcp_c.writeGPIO(cp);
 	} else {
-		mcp_l.writeGPIO((uint8_t) ~ls);
+		mcp_l.writeGPIO((uint8_t) (~ls & 0x7F));
 		mcp_c.writeGPIO((uint8_t) ~cp);
 	}
 
@@ -1971,7 +1979,8 @@ case BAND_160:
 case BAND_80:
 case BAND_60:
 	atu_band_params.max_cp = 0xff;
-	atu_band_params.max_ls = 0xff;
+	/* 0x7F, nie 0xFF: bit 7 Ls to przekaźnik bez cewki (drut). */
+	atu_band_params.max_ls = 0x7f;
 	atu_band_params.min_step = 0x02;
 	break;
 case BAND_40:

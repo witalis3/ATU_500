@@ -87,7 +87,7 @@ avr-size -C --mcu=atmega328p Release/ATU_500.elf
 ### Aktualny stan pamięci (build z 2026-11-12)
 
 ```
-Program:   27602 B (84.2% Full)   <-- 26298 B przed 2.0 WIP cd.
+Program:   27616 B (84.3% Full)   <-- 26298 B przed 2.0 WIP cd.
 Data:        614 B (30.0% Full)   <-- było 1649 B (80.5%) przed optymalizacją
 ```
 
@@ -126,6 +126,16 @@ Biny `0..100` to biny częstotliwościowe, `101..111` to biny Band Data
 (`bin_band()` mapuje je wprost na pasmo). Wszystkie zapisy idą przez
 `EEPROM.update()` — zmiana wartości tylko przy różnicy.
 
+**Uwaga sprzętowa: Ls bit 7.** Na pozycji 7 przekaźnika Ls **nie ma cewki**
+— jest kawałek drutu (zwora), więc ten bit musi być zawsze 0:
+- `max_ls = 0x7F` dla 160/80/60 m (wcześniej 0xFF — algorytm przeszukiwał
+  martwe kombinacje, ~2× krótsze strojenie na dole),
+- maska `ls &= 0x7F` w `set_relays()` — stare wpisy z bitem 7 nie zamkną
+  tego przekaźnika (również gałąź `L_invert`: `~ls & 0x7F`),
+- `eeprom_bin_read()` i `eeprom_bin_write()` normalizują bit 7 do 0,
+- `compute_ls_nh()` (LCD) i `ls_to_nh()` w `tools/eep_dump.py` liczą
+  indukcyjność tylko z bitów 0..6 (już wcześniej).
+
 **Wybór banku przy wczytaniu** (`load_bin_bank()`):
 1. bank zapamiętany w RAM dla tego binu (ostatnio zaakceptowany przy TX),
 2. `last_bank` pasma z EEPROM (przetrwa restart),
@@ -148,12 +158,19 @@ Biny `0..100` to biny częstotliwościowe, `101..111` to biny Band Data
 Podgląd zawartości EEPROM (w tym banków i `last_bank`):
 
 ```powershell
-python tools\eep_dump.py Release\eeprom_backup.eep -o raport.txt
+# zrzut z chipa — nazywaj inaczej niż artefakt budowania!
+avrdude -c arduino -p atmega328p -P COM14 -b 57600 -U eeprom:r:eeprom_2026-11-12.eep:i
+python tools\eep_dump.py eeprom_2026-11-12.eep -o raport.txt
 ```
+
+**`build.ps1` nadpisuje `Release\ATU_500.eep`** (objcopy z `.elf`, pusty
+obraz) — nie trzymaj tam zrzutów z chipa. Zrzuty trzymaj w katalogu projektu
+pod datą (`eeprom_YYYY-MM-DD.eep`).
 
 Skrypt sam wykrywa format (binarny / Intel HEX) i waliduje `last_bin`
 (dozwolony też bin Band Data `101+pasmo`) oraz to, czy `last_bank`
-wskazuje istniejący wpis.
+wskazuje istniejący wpis. Wpisy ze starym bitem 7 w Ls są wypisane
+w sekcji `UWAGA`.
 
 ## Wgrywanie na Arduino Nano (Windows 11, PowerShell)
 

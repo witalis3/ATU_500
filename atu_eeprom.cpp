@@ -11,7 +11,7 @@
  *
  *  Format wpisu (3 bajty):
  *    byte 0: config_byte = 0x80 | config  (bit 7 = valid)
- *    byte 1: ls
+ *    byte 1: ls  (bit 7 zawsze 0 — przekaźnik BEZ cewki)
  *    byte 2: cp
  *
  *  Wpis ważny, gdy config_byte ∈ {0x80, 0x81}.
@@ -31,7 +31,9 @@ bool eeprom_bin_read(uint8_t bin, uint8_t bank, atu_point_t *pt)
     uint8_t cfg = EEPROM.read(addr);
     if (cfg != 0x80 && cfg != 0x81) return false;
     pt->config = cfg & 0x01;
-    pt->ls     = EEPROM.read(addr + 1);
+    /* Bit 7 Ls = przekaźnik bez cewki (drut) — normalizujemy przy odczycie,
+     * żeby stare wpisy zachowywały się jak zapisane z bitem 0. */
+    pt->ls     = EEPROM.read(addr + 1) & 0x7F;
     pt->cp     = EEPROM.read(addr + 2);
     pt->rl     = 0;
     return true;
@@ -42,7 +44,8 @@ void eeprom_bin_write(uint8_t bin, uint8_t bank, const atu_point_t *pt)
     if (bin >= TOTAL_BINS || bank >= 3) return;
     int addr = eeprom_bin_addr(bin, bank);
     EEPROM.update(addr,     0x80 | (pt->config & 0x01));
-    EEPROM.update(addr + 1, pt->ls);
+    /* Bit 7 Ls nie ma cewki — zapisujemy zawsze 0 (czysto w EEPROM). */
+    EEPROM.update(addr + 1, pt->ls & 0x7F);
     EEPROM.update(addr + 2, pt->cp);
 }
 

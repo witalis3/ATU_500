@@ -14,6 +14,7 @@
 /* Layout EEPROM w formacie bin-based (3 banki per bin).
  * Każdy wpis: 3 bajty. Adres (bin, bank) = bin*9 + bank*3.
  * Bank = slot anteny (0..2), nie kolejka FIFO.
+ * Ls bit 7 = przekaźnik BEZ cewki (drut) — zawsze 0, patrz eeprom_bin_read().
  *
  *   biny freq     : 0..100   (101 sztuk — patrz tabela BAND_BINS w .ino)
  *   biny Band Data: 101..111 (11 sztuk, per BAND_160..BAND_6)

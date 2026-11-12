@@ -199,6 +199,7 @@ def generate_report(data: bytes, in_path: str, out_path: str):
         out.write("-" * len(line2) + "\n")
 
         filled = [0, 0, 0]
+        bit7_entries = []
         for bin_idx in range(TOTAL_BINS):
             name, start_hz = bin_info(bin_idx)
             entries = [parse_entry(data, bin_idx, b) for b in range(3)]
@@ -210,6 +211,8 @@ def generate_report(data: bytes, in_path: str, out_path: str):
                         f" {'---':>4} {'---':>8} {'---':>4} {'---':>7} {'---':>4} |")
                 else:
                     filled[bank] += 1
+                    if e['ls'] & 0x80:
+                        bit7_entries.append((bin_idx, bank))
                     ls_uh = ls_to_nh(e['ls']) / 1000.0
                     cp_pf = cp_to_pf(e['cp'])
                     parts.append(
@@ -220,6 +223,15 @@ def generate_report(data: bytes, in_path: str, out_path: str):
         out.write("\n")
         out.write(f"# Wpisow w bankach: 0={filled[0]}  1={filled[1]}  2={filled[2]}"
                   f"  (razem {sum(filled)})\n")
+
+        if bit7_entries:
+            out.write("#\n")
+            out.write("# UWAGA: bit 7 Ls = przekaźnik BEZ cewki (kawalek drutu).\n")
+            out.write("#   Firmware 2.0 (od 2026-11-12) nigdy go nie zalacza:\n")
+            out.write("#   max_ls=0x7F na 160/80/60 m + maska w set_relays().\n")
+            out.write("#   Wpisy wymagajace korekty (zapisza sie czysto przy TUNE):\n")
+            for bin_idx, bank in bit7_entries:
+                out.write(f"#     bin {bin_idx:3} bank {bank}\n")
 
         # last_bin + last_bank per pasmo, z walidacja
         out.write("\n")
