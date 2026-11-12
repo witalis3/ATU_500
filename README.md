@@ -9,6 +9,7 @@ inspirowana ATU-100 N7DDC oraz algorytmem strojenia K6JCA.
 - Pamięć ustawień w EEPROM: banki i biny częstotliwości — `atu_eeprom.cpp`
 - Tryb AUTO: detekcja TX, sprawdzanie SWR, ochrona PA (tłumik 6 dB)
 - Panel: LCD 16x2 (I2C), 4 przyciski, diody LED SWR
+- Ekran startowy: wersja firmware + data wersji
 - Pomiar mocy i SWR z mostka: Vf (A7) / Vr (A6)
 
 ## Struktura
@@ -33,8 +34,35 @@ Wymagania: Sloeber w `D:\Sloeber443`, PowerShell (Windows 11).
 .\build.ps1 -Upload       # build + wgranie na Arduino (CH340, Old Bootloader 57600)
 ```
 
-Po buildzie skrypt wypisuje zajętość pamięci. **Uwaga na SRAM** — obecnie ~80%,
-każda nowa zmienna globalna może przepełnić stos (szczegóły w `AGENTS.md`).
+Po buildzie skrypt wypisuje zajętość pamięci (szczegóły niżej).
+
+## Pamięć — jak czytać `avr-size`
+
+```
+Program:   28308 bytes (86.4% Full)
+Data:        629 bytes (30.7% Full)
+```
+
+Procenty liczone są **do całej pamięci mikrokontrolera**, a nie do obszaru
+pozostałego po bootloaderze:
+
+| Pamięć | Rozmiar | Co pokazuje `avr-size` |
+|---|---|---|
+| Flash | 32 768 B (32 kB) | `Program` = `.text` + `.data` (+ `.bootloader`) |
+| SRAM | 2 048 B (2 kB) | `Data` = `.data` + `.bss` + `.noinit` |
+
+**Ten projekt nie używa bootloadera** (wgrywanie ISP przez programator
+Pololu / STK500v2), więc do dyspozycji jest całe 32 kB: obecnie wolne
+**~4,4 kB** flasha. Gdyby ktoś wgrywał przez bootloader Arduino, od 32 768 B
+trzeba odjąć jego rozmiar (optiboot 512 B, stary ATmegaBOOT 2 048 B) — wtedy
+`avr-size` podałby zbyt optymistyczny procent (86% zamiast ~92%).
+
+Krytyczny jest **SRAM**, nie flash: przy 629 B zajętych na stos zostaje
+~1 419 B. Przekroczenie 75% (1 536 B) = natychmiastowa optymalizacja
+(szczegóły i sposoby oszczędzania w `AGENTS.md`).
+
+Ekran startowy pokazuje wersję (górna linia) i datę wersji (dolna linia) —
+`FW_VERSION` / `FW_DATE` w `ATU_500.ino`.
 
 ## Wgrywanie
 
@@ -46,6 +74,11 @@ avrdude -C "D:/Sloeber443/arduinoPlugin/packages/arduino/tools/avrdude/6.3.0-ard
 ```
 
 `-D` jest istotne — bez niego avrdude kasuje EEPROM z zapisanymi strojeniami.
+
+W tej płytce **nie ma bootloadera** — podstawowa droga to ISP przez
+programator (Pololu USB AVR Programmer v2.1, `-c stk500v2`, port
+*Programming Port*): Sloeber → **Program** albo `avrdude` z terminala.
+Przy ISP **nie wolno używać `-D`** (szczegóły w `AGENTS.md`).
 
 ## Historia wersji
 

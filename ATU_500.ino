@@ -77,6 +77,39 @@
  *   	  max_ls = 0x7F na 160/80/60 m (mniej przeszukiwania), maska w
  *   	  set_relays() i przy odczycie EEPROM (stare wpisy z bitem 7 są
  *   	  bezpieczne — pomiar jak dla bitu wyzerowanego)
+ *   2.0 WIP cd.3 (2026-11-12)
+ *   	- histereza wyboru binu (BIN_HYST_HZ = 5 kHz): przejście w górę
+ *   	  wg tabeli nominalnej, powrót w dół dopiero po spadku poniżej
+ *   	  granicy — koniec klepania przekaźnikami bin 32 <-> 33 przy
+ *   	  granicy 7.145 MHz na 40 m (szum pomiaru ±800 Hz w SSB)
+ *   	- detekcja TX z histerezą czasową (TX_STOP_HOLD_MS = 500 ms):
+ *   	  przerwy między sylabami nie kończą sesji TX (koniec resetu
+ *   	  auto-check i TUNE_REQUEST co zdanie)
+ *   	- AUTO_SEARCH_MIN_TX_MS liczony od początku ciągłej nośnej i tylko
+ *   	  przy obecnym RF — szukanie banków nie startuje w przerwie SSB
+ *   2.0 WIP cd.4 (2026-11-12)
+ *   	- własny licznik częstotliwości (Timer1 jako licznik T1 + Timer2 OVF
+ *   	  jako brama 10,24 ms) zamiast biblioteki FreqCounter. Biblioteka
+ *   	  wyłączała Timer0 na czas bramy, więc millis() tracił ~9 ms na
+ *   	  każde 22 ms i wszystkie timeouty biegły ~2x za wolno
+ *   	- brama startuje TYLKO przy obecnej nośnej (wcześniej startowała
+ *   	  w ciszy, a SSB zaczynający się w środku bramy dawał zaniżenie
+ *   	  o kilka % — stąd bin 27 zamiast 32)
+ *   	- wynik ważny tylko gdy nośna jest na starcie i końcu bramy;
+ *   	  mediana 3 próbek, które muszą wypaść w tym samym binie lub
+ *   	  w dwóch sąsiednich (próg "binowy", nie w Hz — biny mają 15..56 kHz)
+ *   2.0 WIP cd.5 (2026-11-12)
+ *   	- poprawiony preskaler Timer2 w liczniku freq: ma być SAMO CS22
+ *   	  (100 = /64 → 1,024 ms). CS22|CS21 (110) to /256 → brama 40,96 ms
+ *   	  i pomiar 4x za duży (7,024 MHz pokazywało 28,087 MHz = bin 61
+ *   	  z 10 m, więc auto-load wybierał złe biny)
+ *   	- current_freq_hz zerowane na starcie TX i przy zmianie pasma —
+ *   	  LCD nie pokazuje już "zamarzniętej" częstotliwości z poprzedniego
+ *   	  nadawania, zanim nie ma świeżego pomiaru
+ *   	- ekran startowy: górna linia = wersja (FW_VERSION), dolna = data
+ *   	  wersji (FW_DATE), zamiast "ATU-500"; 1,5 s zamiast 0,5 s
+ *   	- FREQ_CAL_FACTOR skalibrowany na 0.999841 (nośna 7.024 MHz zgodna
+ *   	  ze wskazaniem radia); auto-load binu działa raz na nadawanie
  */
 
 #define DEBUG
@@ -98,11 +131,28 @@ static const uint16_t IND_NH[7] PROGMEM = { 50, 100, 220, 450, 1000, 2200, 4400 
 #define ATU_TUNE_POWER_MAX_W  250.0f
 /* Czas wygaszenia podświetlenia LCD po ustaniu aktywności (ms). */
 #define LCD_BACKLIGHT_TIMEOUT_MS  10000UL
-/* Pomiar częstotliwości — FreqCounter + zewnętrzny dzielnik /8.
- * Kalibracja z testów: f_comp=0, poprawka 0.999702 (kryształ Nano). */
-#define FREQ_GATE_MS       10
+/* Wersja firmware i data wersji — pokazywane na LCD przy starcie:
+ * górna linia = FW_VERSION, dolna = FW_DATE. Utrzymywać zgodnie
+ * z ostatnim wpisem w "Historii zmian" na górze tego pliku. */
+#define FW_VERSION  "2.0 WIP cd.5"
+#define FW_DATE     "2026-11-12"
+/* Pomiar częstotliwości — Timer1 liczy impulsy T1 (D5) za dzielnikiem /8,
+ * bramę odmierza Timer2 (przerwanie przepełnienia). Kalibracja z testów:
+ * poprawka 0.999841 (dopasowana na 7.024 MHz, zgodna ze wskazaniem radia). */
+#define FREQ_GATE_TICKS    10	/* brama = 10 × 1,024 ms = 10,24 ms */
+#define FREQ_GATE_US       10240UL	/* dokładna długość bramy [µs] */
 #define FREQ_DIVIDER       8
-#define FREQ_CAL_FACTOR    0.999499f
+/* Poprawka kalibracyjna. Wynik = raw × FREQ_DIVIDER / brama × ta stała,
+ * więc dla danej bramy jest to po prostu mnożnik skali — zmiana bramy
+ * (np. 10,24 ms zamiast 10 ms) NIE wymaga rekalibracji, bo brama jest
+ * podstawiona we wzorze.
+ * Rekalibracja (gdy LCD w trybie "freq" nie zgadza się ze wskazaniem
+ * radia): wgrać FREQ_CAL_FACTOR = 1.0, nadać nośną o znanej F (np. CW/FT8
+ * na 7.074000 MHz), odczytać zmierzone M i ustawić F/M. */
+#define FREQ_CAL_FACTOR    0.999841f
+/* Mediana z 3 pomiarów — pojedynczy "urwany" wynik (nośna pojawiła się
+ * w środku bramy) dawał zaniżenie o kilka % = biny 27 zamiast 32. */
+#define FREQ_SAMPLES       3
 
 /* ToDo Nieaktualne? Próg "złego SWR" przy auto-detekcji anteny.
  * Jeśli po TX start zmierzony SWR > tej wartości, ATU testuje banki
@@ -129,6 +179,19 @@ static const uint16_t IND_NH[7] PROGMEM = { 50, 100, 220, 450, 1000, 2200, 4400 
  * nie ma zapisanego dopasowania (np. przerwa w antenie). */
 #define AUTO_BANK_SEARCH_COOLDOWN_MS  10000UL
 
+/* Histereza wyboru binu na osi częstotliwości [Hz]. Przejście w górę
+ * (do wyższego binu) idzie wg tabeli BAND_BINS, a powrót w dół dopiero
+ * po spadku częstotliwości o BIN_HYST_HZ poniżej granicy binu. Bez tego
+ * szum pomiaru (LSB = 800 Hz przy bramce 10 ms, w SSB dochodzi modulacja)
+ * przy granicy 7.145 MHz klepał przekaźnikami: bin 32 <-> 33. */
+#define BIN_HYST_HZ  5000UL
+
+/* Czas bez RF, po którym uznajemy, że nadawanie się skończyło (ms).
+ * W SSB przerwy między sylabami dają fwd ≈ 0. Bez tej zwłoki każde
+ * zdanie startowało nową sesję TX: reset auto-check, TUNE_REQUEST OFF/ON
+ * i ponowne wczytywanie binu (dodatkowe źródło przełączeń). */
+#define TX_STOP_HOLD_MS  500
+
 #define MODE_BUTTON_PIN   A3   // przełączanie trybu wyświetlania LCD button4, prawy górny
 
 //#define SERIAL_RX_BUFFER_SIZE 16
@@ -152,11 +215,59 @@ Bounce bypass_b = Bounce();
 bool bypass_flag = false; /* true = wszystkie przekaźniki OFF */
 Bounce mode_b = Bounce();	// przycisk zmiany wyświetlania
 
-/* Pomiar częstotliwości — nieblokujący, wywoływany co 22 ms */
-#include <FreqCounter.h>
+/* =========================================================================
+ *  Pomiar częstotliwości — własny licznik, bez biblioteki FreqCounter.
+ *
+ *  Timer1 (16 bit) liczy impulsy na T1 = D5 (za zewnętrznym dzielnikiem /8),
+ *  Timer2 (przerwanie przepełnienia, preskaler 64 → 1,024 ms) odmierza bramę.
+ *
+ *  Dlaczego nie FreqCounter:
+ *   1) `start()` wyłącza przerwanie Timer0 na czas bramy, więc millis()
+ *      traci ~9 ms na każde 22 ms — wszystkie timeouty (TX_STOP_HOLD_MS,
+ *      AUTO_SEARCH_MIN_TX_MS, cooldown, delay()) biegły ~2x za wolno.
+ *   2) Brama startowała niezależnie od obecności nośnej. Gdy SSB zaczynał
+ *      się w środku bramy, wynik był zaniżony o brakujący ułamek —
+ *      obserwowane w logu 2% (6.99 MHz zamiast 7.145 MHz = bin 27).
+ *
+ *  Tutaj: bramę uruchamiamy TYLKO przy obecnym RF, wymagamy RF także na
+ *  końcu bramy, a wynik przechodzi przez medianę 3 próbek.
+ *  Biblioteka FreqCounter jest usunięta z projektu (2026-11-12) — jej
+ *  TIMER2_COMPA kolidowałby z naszym ISR (TIMER2_OVF).
+ * ========================================================================= */
 static uint32_t current_freq_hz = 0; /* Hz, 0 = brak sygnału */
 static bool freq_measure_active = false;
 static unsigned long freq_measure_start = 0;
+
+#include <avr/interrupt.h>
+
+static volatile uint16_t fc_count;   /* TCNT1 na koniec bramy */
+static volatile uint8_t  fc_mlt;     /* przepełnienia Timer1 w bramie */
+static volatile uint8_t  fc_ticks;   /* ticki bramy (1,024 ms) */
+static volatile bool     fc_ready;
+
+static uint32_t freq_samples[FREQ_SAMPLES];
+static uint8_t  freq_sample_n;
+
+ISR(TIMER2_OVF_vect)
+{
+	/* Sprawdzenie przepełnienia Timer1 musi być co ~1 ms: przy 6 m
+	 * (52 MHz / 8 = 6,5 MHz) 16-bit licznik przepełnia się co ~10 ms. */
+	if (TIFR1 & (1 << TOV1)) {
+		fc_mlt++;
+		TIFR1 = (1 << TOV1);	/* flagę kasuje się wpisaniem 1 */
+	}
+	if (++fc_ticks >= FREQ_GATE_TICKS) {
+		TCCR1B &= (uint8_t) ~0x07;	/* stop licznika T1 */
+		fc_count = TCNT1;
+		if (TIFR1 & (1 << TOV1)) {	/* przepełnienie tuż przed stopem */
+			fc_mlt++;
+			TIFR1 = (1 << TOV1);
+		}
+		TIMSK2 &= (uint8_t) ~(1 << TOIE2);
+		fc_ready = true;
+	}
+}
+
 static uint8_t display_mode = 0; /* 0 = główny (L/C), 1 = częstotliwość */
 /* Nowa logika automatycznego ładowania binu przy nadawaniu. */
 static bool tx_active = false; /* czy nadawanie trwa */
@@ -175,6 +286,13 @@ static bool band_config_loaded     = false;  /* czy po zmianie pasma wczytano us
 static bool freq_fresh = false; /* czy freq zmierzona od początku TX */
 static bool auto_load_done = false; /* czy próbowaliśmy auto-load w tej sesji TX */
 static unsigned long tx_start_ms = 0;
+/* Histereza czasowa detekcji TX (TX_STOP_HOLD_MS):
+ *   tx_last_rf_ms — ostatni tick pomiaru z RF >= TX_DETECT_MIN_W,
+ *   rf_since_ms   — początek bieżącej ciągłej nośnej (dla AUTO_SEARCH_MIN_TX_MS),
+ *   rf_present    — czy poprzedni tick miał RF. */
+static unsigned long tx_last_rf_ms = 0;
+static unsigned long rf_since_ms   = 0;
+static bool rf_present = false;
 
 static bool need_tune_warning = false; /* czy pokazać "Strojenie!" na LCD */
 
@@ -277,8 +395,14 @@ static int band_first_stored_freq_bin(uint8_t band_idx) {
 }
 
 /* Mapowanie częstotliwości [Hz] → globalny indeks binu.
+ * cur_bin >= 0 włącza histerezę (Schmitt na osi częstotliwości):
+ *   - przejście w górę (wyższy bin) idzie wg tabeli nominalnej,
+ *   - powrót w dół dopiero, gdy częstotliwość spadnie o BIN_HYST_HZ
+ *     poniżej dolnej granicy binu cur_bin.
+ * Bez tego szum pomiaru przy granicy binu (np. 7.145 MHz na 40 m)
+ * klepał przekaźnikami 32 <-> 33.
  * Zwraca -1, gdy częstotliwość poza wszystkimi pasmami. */
-int freq_to_bin(uint32_t freq_hz) {
+static int freq_to_bin_ex(uint32_t freq_hz, int cur_bin) {
 	if (freq_hz == 0)
 		return -1;
 
@@ -294,10 +418,27 @@ int freq_to_bin(uint32_t freq_hz) {
 			uint16_t bin_in_band = off / size_hz;
 			if (bin_in_band >= count)
 				bin_in_band = count - 1;
+			/* Ten sam bin, w którym już jesteśmy (cur_bin wyżej niż
+			 * wynik nominalny) — trzymamy go w obszarze histerezy. */
+			if (cur_bin >= (int) base && cur_bin < (int) (base + count)
+					&& cur_bin > (int) base + (int) bin_in_band) {
+				uint32_t low_hz = start_hz
+						+ (uint32_t) (cur_bin - (int) base) * size_hz;
+				if (freq_hz >= low_hz - BIN_HYST_HZ)
+					return cur_bin;
+			}
 			return base + bin_in_band;
 		}
 	}
 	return -1;
+}
+
+int freq_to_bin(uint32_t freq_hz) {
+	return freq_to_bin_ex(freq_hz, -1);
+}
+
+static int freq_to_bin_hyst(uint32_t freq_hz, int cur_bin) {
+	return freq_to_bin_ex(freq_hz, cur_bin);
 }
 
 /* Indeks pasma (BAND_BINS[] = kod Band Data) dla dowolnego binu.
@@ -976,8 +1117,10 @@ void setup() {
 
     lcd.clear();
 	lcd.setCursor(0, 0);
-	lcd.print(F("ATU-500"));
-	delay(500);
+	lcd.print(F(FW_VERSION));	/* górna linia — wersja */
+	lcd.setCursor(0, 1);
+	lcd.print(F(FW_DATE));		/* dolna linia — data wersji */
+	delay(1500);
 	lcd.clear();
 
 	/* Diody statusu SWR — aktywne w stanie niskim (anody do +5V).
@@ -990,39 +1133,133 @@ void setup() {
 	czas_250ms = millis();
 }
 
-/* Nieblokujący pomiar częstotliwości. Wywoływać cyklicznie (np. co 22 ms).
- * Pierwsze wywołanie startuje bramkę, kolejne sprawdzają gotowość.
- * Zwraca true, gdy w tej iteracji odczytano nowy wynik. */
-static bool freq_update(void) {
+/* Start bramy: Timer1 = licznik zdarzeń T1 (D5), Timer2 = 1,024 ms. */
+static void freq_start(void)
+{
+	TCCR1A = 0;
+	TCCR1B = 0;
+	TCNT1  = 0;
+	TIFR1  = (1 << TOV1);
+	fc_mlt   = 0;
+	fc_count = 0;
+	fc_ticks = 0;
+	fc_ready = false;
+
+	/* Timer2: tryb normalny, preskaler 64 → przepełnienie co 1,024 ms.
+	 * UWAGA: preskaler 64 to SAMO CS22 (bity 100). CS22|CS21 = 110 to
+	 * preskaler 256 → przepełnienie co 4,096 ms, brama 40,96 ms i pomiar
+	 * 4x za duży (objaw: 7,024 MHz → 28,087 MHz → bin 61).
+	 * Wektor przepełnienia (TIMER2_OVF) — TIMER2_COMPA należał do
+	 * usuniętej z projektu biblioteki FreqCounter (kolizja wektorów). */
+	TCCR2A = 0;
+	TCCR2B = (1 << CS22);
+	TCNT2  = 0;
+	GTCCR  = (1 << PSRASY);		/* zeruj preskaler Timer2 */
+	TIFR2  = (1 << TOV2);		/* skasuj zaległą flagę przepełnienia */
+	TIMSK2 |= (1 << TOIE2);
+
+	/* Timer1: zegar zewnętrzny, zbocze narastające na T1 */
+	TCCR1B = (1 << CS12) | (1 << CS11) | (1 << CS10);
+}
+
+static void freq_abort(void)
+{
+	TCCR1B &= (uint8_t) ~0x07;
+	TIMSK2 &= (uint8_t) ~(1 << TOIE2);
+	freq_measure_active = false;
+}
+
+/* Bufor 3 ostatnich pomiarów + mediana. Próbki muszą wypaść w tym samym
+ * binie albo w dwóch sąsiednich (częstotliwość tuż przy granicy) — inaczej
+ * pomiar jest niewiarygodny (np. brama zaczęła się w środku sylaby SSB
+ * i zaniżyła wynik o kilka %, co dawało bin 27 zamiast 32).
+ * Próg jest "binowy", a nie w Hz, bo biny mają różną szerokość
+ * (15 kHz na 60 m, 56 kHz na 10 m). */
+static bool freq_filter(uint32_t f, uint32_t *out)
+{
+	if (freq_sample_n < FREQ_SAMPLES) {
+		freq_samples[freq_sample_n++] = f;
+	} else {
+		for (uint8_t i = 1; i < FREQ_SAMPLES; i++)
+			freq_samples[i - 1] = freq_samples[i];
+		freq_samples[FREQ_SAMPLES - 1] = f;
+	}
+	if (freq_sample_n < FREQ_SAMPLES)
+		return false;
+
+#if FREQ_SAMPLES != 3
+#error "mediana liczy się jako suma - min - max tylko dla 3 próbek"
+#endif
+	int b0 = freq_to_bin(freq_samples[0]);
+	int b1 = freq_to_bin(freq_samples[1]);
+	int b2 = freq_to_bin(freq_samples[2]);
+	if (!(b0 < 0 && b1 < 0 && b2 < 0)) {	/* wszystkie poza binami = OK */
+		if (b0 < 0 || b1 < 0 || b2 < 0)
+			return false;	/* mieszanka w binie / poza binami */
+		int bin_min = b0, bin_max = b0;
+		if (b1 < bin_min) bin_min = b1;
+		if (b1 > bin_max) bin_max = b1;
+		if (b2 < bin_min) bin_min = b2;
+		if (b2 > bin_max) bin_max = b2;
+		if ((bin_max - bin_min) > 1)
+			return false;	/* próbki z różnych rejonów pasa */
+	}
+
+	uint32_t mn = freq_samples[0], mx = freq_samples[0], sum = 0;
+	for (uint8_t i = 0; i < FREQ_SAMPLES; i++) {
+		uint32_t v = freq_samples[i];
+		sum += v;
+		if (v < mn) mn = v;
+		if (v > mx) mx = v;
+	}
+	*out = sum - mn - mx;	/* mediana z 3 próbek */
+	return true;
+}
+
+/* Nieblokujący pomiar częstotliwości. Wywoływać cyklicznie (co 22 ms),
+ * rf_now = czy NOŚNA jest obecna. Brama startuje tylko przy nośnej,
+ * a wynik odrzucamy, gdy nośna zniknęła przed końcem bramy (SSB!).
+ * Zwraca true, gdy jest nowa, przefiltrowana częstotliwość. */
+static bool freq_update(bool rf_now)
+{
 	if (!freq_measure_active) {
-		FreqCounter::start(FREQ_GATE_MS);
+		if (!rf_now)
+			return false;	/* cisza — nie zaśmiecaj licznika */
+		freq_start();
 		freq_measure_active = true;
 		freq_measure_start = millis();
 		return false;
 	}
 
-	if (FreqCounter::f_ready) {
-		uint32_t raw = FreqCounter::f_freq;
-		/* raw to liczba impulsów w bramce. Konwersja:
-		 *   f_rf_hz = raw × divider × (1000/gate_ms) × kalibracja */
-		uint32_t f = (uint32_t) ((float) raw * (float) FREQ_DIVIDER
-				* (1000.0f / (float) FREQ_GATE_MS) * FREQ_CAL_FACTOR);
-		current_freq_hz = f;
-		freq_measure_active = false;
-
-		//Serial.print(F("FREQ: ")); Serial.print(current_freq_hz);
-		//Serial.println(F(" Hz"));
-
-		return true;
+	if (!fc_ready) {
+		/* Safety timeout — brama powinna się skończyć po ~10 ms */
+		if ((millis() - freq_measure_start) > 30UL) {
+			freq_abort();
+			current_freq_hz = 0;
+		}
+		return false;
 	}
 
-	/* Safety timeout — gdyby bramka nie wystartowała (brak sygnału?) */
-	if ((millis() - freq_measure_start) > (FREQ_GATE_MS * 20UL)) {
-		FreqCounter::start(0); /* abort */
-		freq_measure_active = false;
-		current_freq_hz = 0;
-	}
-	return false;
+	uint32_t raw = (uint32_t) fc_mlt * 65536UL + fc_count;
+	freq_measure_active = false;
+	fc_ready = false;
+
+	/* Nośna zniknęła w trakcie bramy albo licznik złapał śmieci:
+	 * wynik do kosza, kolejna próbka przy następnym ticku. */
+	if (!rf_now || raw < 50)
+		return false;
+
+	/* f_rf_hz = raw × divider × (1e6/gate_us) × kalibracja */
+	uint32_t f = (uint32_t) ((float) raw * (float) FREQ_DIVIDER
+			* (1000000.0f / (float) FREQ_GATE_US) * FREQ_CAL_FACTOR);
+
+	if (!freq_filter(f, &f))
+		return false;
+
+	current_freq_hz = f;
+	//Serial.print(F("FREQ: ")); Serial.print(f);
+	//Serial.print(F(" raw=")); Serial.println(raw);
+	return true;
 }
 
 void loop() {
@@ -1033,6 +1270,8 @@ void loop() {
 		if (new_band != current_band) {
 			current_band = new_band;
 			band_config_loaded = false;
+			freq_sample_n = 0;	/* inna częstotliwość — filtr od zera */
+			current_freq_hz = 0;	/* nie pokazuj frequencji starego pasma */
 
 			band_changed_since_tx = true;
 			/* Nowe pasmo — reset cache, żeby pierwszy TX zrobił search. */
@@ -1160,12 +1399,17 @@ void loop() {
 		bool has_rf = (rl_rc == 0) && (swr < 99.0f);
 		update_leds(swr, has_rf);
 
-		/* Pomiar częstotliwości — poza strojeniem. */
+		/* --- Detekcja nośnej (RF) --- */
+		float p_now = measure_power_w();
+		bool rf_now = (p_now >= TX_DETECT_MIN_W);
+
+		/* Pomiar częstotliwości — poza strojeniem, tylko przy nośnej. */
 		if (!tune_flag) {
-			if (freq_update()) {
+			if (freq_update(rf_now)) {
 				freq_fresh = true;
-				/* Zapamiętaj ostatni bin zmierzony w danym pasmie. */
-				int fb = freq_to_bin(current_freq_hz);
+				/* Zapamiętaj ostatni bin zmierzony w danym pasmie.
+				 * Z histerezą — zgodnie z tym, co jest na przekaźnikach. */
+				int fb = freq_to_bin_hyst(current_freq_hz, applied_bin);
 				int bi = bin_band(fb);
 				if (bi >= 0)
 					last_band_freq_bin[bi] = (int8_t) fb;
@@ -1173,14 +1417,32 @@ void loop() {
 		}
 
 		/* --- Detekcja start/stop nadawania --- */
-		float p_now = measure_power_w();
-		bool tx_now = (p_now >= TX_DETECT_MIN_W);
+
+		/* Start TX natychmiast przy pierwszym RF, koniec dopiero po
+		 * TX_STOP_HOLD_MS ciszy — przerwy między sylabami SSB nie kończą
+		 * sesji TX (nie resetują auto-check i nie klikają TUNE_REQUEST). */
+		if (rf_now && !rf_present)
+			rf_since_ms = millis();
+		rf_present = rf_now;
+		if (rf_now)
+			tx_last_rf_ms = millis();
+
+		bool tx_now = rf_now
+				|| (tx_active
+						&& (millis() - tx_last_rf_ms) < TX_STOP_HOLD_MS);
 
         if (tx_now && !tx_active) {
             auto_load_done    = false;
             freq_fresh        = false;
             need_tune_warning = false;
             tx_start_ms       = millis();
+            /* Nowa sesja TX — filtr częstotliwości startuje od zera,
+             * żeby nie mieszać próbek z poprzedniego nadawania.
+             * current_freq_hz też zerujemy: LCD nie może pokazywać
+             * częstotliwości z poprzedniego nadawania/pasma, dopóki
+             * nie ma świeżego pomiaru (3 bramki ≈ 66 ms). */
+            freq_sample_n     = 0;
+            current_freq_hz   = 0;
 
             /* Tłumik 6 dB tylko wtedy, gdy stan przekaźników jest nieznany
              * (brak konfiguracji dla nowego pasma). Wersja 1.9 nie tłumiła
@@ -1256,7 +1518,10 @@ void loop() {
 				&& (millis() - tx_start_ms) >= AUTO_SWR_CHECK_DELAY_MS) {
 
 			bool have_freq = (freq_fresh && current_freq_hz > 0);
-			int  bin       = have_freq ? freq_to_bin(current_freq_hz) : -1;
+			/* Histereza: przy granicy binu (np. 7.145 MHz na 40 m)
+			 * pomiar skacze o 800 Hz i bez tego przełączał bin 32/33. */
+			int  bin       = have_freq ?
+					freq_to_bin_hyst(current_freq_hz, applied_bin) : -1;
 			bool relays_changed = false;
 
 			/* 1) Szybkie wczytanie konfiguracji dla zmierzonego binu.
@@ -1320,8 +1585,8 @@ void loop() {
 				 * sprawdź pozostałe banki (sloty anten) w tym binie.
 				 * auto_load_done dopiero po próbie — gdy brak pomiaru
 				 * freq, czekamy na kolejny tick. */
-				if (bin >= 0
-						&& (millis() - tx_start_ms) >= AUTO_SEARCH_MIN_TX_MS
+				if (bin >= 0 && rf_now
+						&& (millis() - rf_since_ms) >= AUTO_SEARCH_MIN_TX_MS
 						&& (last_bank_search_ms == 0
 								|| (millis() - last_bank_search_ms)
 										>= AUTO_BANK_SEARCH_COOLDOWN_MS)) {
@@ -1368,7 +1633,8 @@ void loop() {
 				tune_request(false);
 				need_tune_warning = false;
 				auto_load_done = true;
-			} else if ((millis() - tx_start_ms) >= AUTO_SEARCH_MIN_TX_MS) {
+			} else if (rf_now
+					&& (millis() - rf_since_ms) >= AUTO_SEARCH_MIN_TX_MS) {
 				/* Pierwszy raz w tym binie i nośna trwa dość długo. */
 #ifdef DEBUG
 				Serial.print(F("Auto-check: freq="));
@@ -1898,7 +2164,7 @@ if (display_mode == 0) {
 } else {
 	/* 6 znaków: bin + slot anteny (bank), np. "   #2b1", " #100b1".
 	 * Slot '-', gdy bank nieznany (np. po BYPASS). */
-	int bin = freq_to_bin(current_freq_hz);
+	int bin = freq_to_bin_hyst(current_freq_hz, applied_bin);
 	if (bin < 0) {
 		lcd.print(F("  ----"));
 	} else {

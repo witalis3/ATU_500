@@ -62,11 +62,6 @@
 			<locationURI>ECLIPSE_HOME/arduinoPlugin/packages/arduino/hardware/avr/1.8.6/libraries/EEPROM</locationURI>
 		</link>
 		<link>
-			<name>libraries/FreqCounter</name>
-			<type>2</type>
-			<location>C:/Users/witol/Documents/Arduino/libraries/FreqCounter</location>
-		</link>
-		<link>
 			<name>libraries/LiquidCrystal_I2C</name>
 			<type>2</type>
 			<location>C:/Users/witol/Documents/Arduino/libraries/LiquidCrystal_I2C</location>

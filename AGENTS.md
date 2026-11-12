@@ -31,7 +31,11 @@ przy SWR ≥ 3.0 (patrz `git log` i nagłówek `ATU_500.ino`, wpis `2.0 WIP cd.`
 | `docs/notatki-deepseek.txt` | Archiwum notatek z sesji DeepSeek (zastąpione przez ten plik) |
 
 Biblioteki: `LiquidCrystal_I2C` (LCD 16x2, I2C 0x27), `Adafruit_MCP23X08` (ekspandery MCP, magistrala I2C),
-`Bounce2` (debounce przycisków), `FreqCounter` (pomiar częstotliwości).
+`Bounce2` (debounce przycisków). `FreqCounter` — **nieużywana**: pomiar
+częstotliwości jest zrobiony w `ATU_500.ino` (Timer1 = licznik T1, Timer2 OVF =
+brama 10,24 ms). Biblioteka została w projekcie Sloebera; można ją usunąć
+(*Arduino → Remove library from selected project*) — jej `TIMER2_COMPA` nie
+jest włączane, więc nie koliduje.
 
 ## Zasady pisania kodu (ATmega328P — tylko 2048 B SRAM)
 
@@ -87,13 +91,34 @@ avr-size -C --mcu=atmega328p Release/ATU_500.elf
 ### Aktualny stan pamięci (build z 2026-11-12)
 
 ```
-Program:   27616 B (84.3% Full)   <-- 26298 B przed 2.0 WIP cd.
-Data:        614 B (30.0% Full)   <-- było 1649 B (80.5%) przed optymalizacją
+Program:   28308 B (86.4% Full)   <-- 28026 B przed własnym licznikiem freq (2.0 WIP cd.4)
+Data:        629 B (30.7% Full)   <-- było 1649 B (80.5%) przed optymalizacją
 ```
 
-Zapas na stos: ~1430 B. Wcześniejsze restarty (przy 80.5%) były najprawdopodobniej
-przepełnieniem stosu — po optymalizacji ten powód powinien zniknąć. Wzrost flash
-o ~1,3 kB w 2.0 WIP cd. to głównie napisy `DEBUG` (auto-check / auto-search).
+**Procenty `avr-size` liczone są do CAŁEJ pamięci kostki**, nie do obszaru
+po bootloaderze:
+
+- `Program` → `.text + .data` w odniesieniu do **32 768 B** flasha,
+- `Data` → `.data + .bss + .noinit` w odniesieniu do **2 048 B** SRAM.
+
+W tym egzemplarzu **nie używa się bootloadera** (wgrywanie ISP przez Pololu /
+STK500v2), więc całe 32 kB jest do dyspozycji aplikacji — obecnie wolne
+**~4,4 kB** flasha. Gdyby ktoś wgrał bootloader Arduino, od 32 768 B trzeba
+odjąć 512 B (optiboot) lub 2 048 B (stary ATmegaBOOT); `avr-size` nadal
+liczyłby procent od 32 768 B, czyli **zawyżałby zapas** (86% zamiast ~92%).
+
+Nagłówek LCD przy starcie: górna linia = `FW_VERSION`, dolna = `FW_DATE`
+(definicje w `ATU_500.ino`, aktualizować razem z „Historią zmian").
+
+**Wiarygodny jest tylko `.\build.ps1 -Clean`.** Buildy przyrostowe z LTO
+potrafią podać zawyżony rozmiar `Data` (np. 637 B zamiast 629 B) — różnica
+to pozostałości po poprzedniej wersji w `Release\`.
+
+Zapas na stos: ~1419 B (2048 − 629). Wcześniejsze restarty (przy 80.5%) były
+najprawdopodobniej przepełnieniem stosu — po optymalizacji ten powód powinien
+zniknąć. Wzrost flash o ~1,3 kB w 2.0 WIP cd. to głównie napisy `DEBUG`
+(auto-check / auto-search). Histereza binów + hold TX to +410 B, własny
+licznik częstotliwości +320 B.
 
 **Skąd wzięła się oszczędność (nie powtarzaj tych błędów):**
 - `BAND_BINS[]`, `CAP_PF[]`, `IND_NH[]` → `PROGMEM` + `pgm_read_*` (−162 B).
@@ -148,12 +173,76 @@ Biny `0..100` to biny częstotliwościowe, `101..111` to biny Band Data
 **Auto-szukanie przy SWR ≥ 3.0** (stałe w `ATU_500.ino`):
 - ochrona PA (`tune_request(true)` + „Strojenie!") działa natychmiast,
 - próba innych banków dopiero po `AUTO_SEARCH_MIN_TX_MS` (400 ms) ciągłej
-  nośnej — krótkie elementy CW nie są blokowane,
+  nośnej — krótkie elementy CW nie są blokowane; czas liczony od początku
+  **ciągłej** nośnej (`rf_since_ms`) i tylko przy obecnym RF, więc przerwa
+  w SSB nie odpala szukania,
 - nie częściej niż co `AUTO_BANK_SEARCH_COOLDOWN_MS` (10 000 ms);
   `last_bank_search_ms == 0` omija cooldown przy pierwszej próbie,
 - pomiar w auto-searchu używa `measure_swr_for(..., require_power=false)` —
   bez czekania na ≥10 W (inaczej ATU zawisłoby po zdjęciu nośnej);
   `abort_requested()` poza TUNE zwraca `adc_fwd < 50`.
+
+**Histereza wyboru binu** (`freq_to_bin_ex(freq, cur_bin)`, `BIN_HYST_HZ` = 5 kHz):
+pomiar częstotliwości ma LSB 800 Hz (bramka 10 ms × dzielnik 8), a w SSB
+dochodzi modulacja — przy granicy binu wynik skakał tam i z powrotem
+(40 m: 7.145 MHz → bin 32 ↔ 33, klepanie przekaźnikami co zdanie).
+Reguła: przejście w górę idzie wg tabeli nominalnej (`BAND_BINS`), a powrót
+w dół dopiero, gdy częstotliwość spadnie o `BIN_HYST_HZ` poniżej dolnej
+granicy binu, który jest na przekaźnikach (`applied_bin`). `applied_bin`
+jest więc **odniesieniem histerezy** — nie zeruj go bez powodu (np. po BYPASS
+przestaje działać, co jest OK). `current_band`/Band Data bez zmian.
+
+**Histereza czasowa detekcji TX** (`TX_STOP_HOLD_MS` = 500 ms): TX startuje
+natychmiast przy pierwszym RF, ale kończy się dopiero po 500 ms ciszy.
+Wcześniej każda przerwa między sylabami dawała `TX stop`/`TX start`,
+a to resetowało `auto_load_done` i klikało `TUNE_REQUEST` (drugie źródło
+przełączeń przy nadawaniu SSB). Uwaga: tłumik 6 dB gaśnie teraz do 500 ms
+po ostatnim RF — bez znaczenia, bo w tym czasie nie ma nośnej.
+
+**Pomiar częstotliwości** (`freq_update(rf_now)`): Timer1 (16 bit) liczy impulsy
+T1 = D5 za zewnętrznym dzielnikiem /8, a Timer2 (przerwanie przepełnienia,
+preskaler 64 → 1,024 ms) odmierza bramę 10,24 ms (`FREQ_GATE_TICKS`).
+Zasady, które wynikają z błędów z 2026-11-12:
+
+- brama startuje **tylko przy obecnej nośnej** — wcześniej startowała w ciszy
+  i gdy SSB zaczynał się w środku bramy, wynik był zaniżony o brakujący
+  ułamek (2% = 150 kHz → bin 27 zamiast 32),
+- wynik jest ważny, gdy nośna jest na starcie **i** na końcu bramy,
+- mediana 3 próbek (`FREQ_SAMPLES`), które muszą wypaść w tym samym binie
+  albo w dwóch sąsiednich — próg jest **binowy**, nie w Hz (biny mają
+  15 kHz na 60 m i 56 kHz na 10 m), więc jitter kilku kHz nie blokuje
+  pomiaru, a "urwana" brama (kilka % błędu = 1..5 binów) jest odrzucana;
+  przy QSY trzeba ~3 bramek (~66 ms), zanim bin się zmieni,
+- LSB = `FREQ_DIVIDER / gate` = **800 Hz**. Skracanie bramki **pogarsza**
+  rozdzielczość (1 ms → 8 kHz), wydłużanie poprawia (20 ms → 400 Hz).
+- **nie używać biblioteki `FreqCounter`**: jej `start()` wyłącza Timer0, przez
+  co `millis()` traci ~9 ms na każde 22 ms (timeouty biegły ~2x za wolno),
+  a brama startowała niezależnie od RF. Własny ISR używa `TIMER2_OVF_vect`,
+  bo `TIMER2_COMPA_vect` należał do biblioteki — kolizja wektorów kończy
+  build błędem. Biblioteka jest **usunięta z projektu** (2026-11-12);
+  nie dodawać jej ponownie.
+- **preskaler Timer2 64 to SAMO `1<<CS22` (bity 100)**. `CS22|CS21` (110) to
+  preskaler **256** → przepełnienie co 4,096 ms, brama 40,96 ms i pomiar
+  **4x za duży** (objaw z 2026-11-12: 7,024 MHz → 28,087 MHz, czyli bin 61
+  z 10 m; auto-load wybierał biny z niewłaściwego pasma).
+
+**Kalibracja częstotliwości** (`FREQ_CAL_FACTOR` = **0.999841**) — jeden mnożnik
+skali: `f = raw × FREQ_DIVIDER / brama × FREQ_CAL_FACTOR`. Ponieważ brama jest
+podstawiona do wzoru, **zmiana długości bramy nie wymaga rekalibracji**
+(starsza wersja: brama 10,000 ms → teraz 10,240 ms, ta sama stała). Stała
+kompensuje kryształ Nano (~500 ppm, brama liczona z jego 16 MHz) i ew. błąd
+dzielnika — nie tor RF. Wartość 0.999841 dopasowana przez użytkownika
+(2026-11-12) na nośnej 7.024 MHz — zgadza się ze wskazaniem radia.
+
+Jak sprawdzić: przycisk MODE przełącza górną linię LCD na częstotliwość
+(`print_freq_mhz`, rozdzielczość 1 kHz). Nadać nośną o znanej częstotliwości
+(CW/FT8, np. 7.074 MHz wg wskazania radia) i porównać. Rekalibracja: ustawić
+`FREQ_CAL_FACTOR = 1.0`, odczytać zmierzone M, wpisać `F_znane / M`.
+
+Dokładność bezwzględna mało tu jednak waży: bin ma 15…56 kHz, a histereza
+dodaje 5 kHz, więc błąd rzędu 0,05% (3,5 kHz na 40 m) jest bez znaczenia —
+istotne jest tylko, żeby przy granicy binu pomiar nie „drgał" (od tego jest
+mediana + histereza).
 
 Podgląd zawartości EEPROM (w tym banków i `last_bank`):
 
