@@ -752,19 +752,11 @@ static bool measure_swr_for(uint8_t ls, uint8_t cp, uint8_t cfg,
 	return true;
 }
 
-/* Wynik przeglądu banków w binie — potrzebny do wyboru slotu przy
- * pełnym strojeniu (nadpisz pusty/najgorszy, nie ruszaj dobrych). */
-typedef struct {
-	bool   any;			/* co najmniej jeden zmierzony bank */
-	int8_t best_bank;	/* najlepszy zmierzony bank, -1 = brak */
-	int8_t worst_bank;	/* najgorszy zmierzony bank, -1 = brak */
-	int8_t empty_bank;	/* pierwszy pusty slot, -1 = brak */
-} bank_search_t;
-
 /* Testuje wszystkie banki w binie, wybiera najlepszy i ZAWSZE go stosuje.
  * Zwraca true, gdy jakikolwiek bank istnieje.
  * SWR zwycięzcy w *swr_out (do decyzji o ostrzeżeniu "Strojenie!").
- * Zapamiętanie banku robi wywołujący — tylko po akceptacji SWR. */
+ * Zapamiętanie banku robi wywołujący — tylko po akceptacji SWR.
+ * bank_search_t jest w ATU_500.h (prototypy Sloebera są przed typedefem). */
 static bool try_stored_banks(int bin, atu_point_t *best_out, float *swr_out,
 		bank_search_t *search_out, bool require_power) {
 	if (bin < 0 || bin >= TOTAL_BINS)

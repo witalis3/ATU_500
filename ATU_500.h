@@ -55,4 +55,15 @@ void update_leds(float swr, bool has_rf);
 /* Inicjalizacja mostka sprzętowego dla atu_tune() */
 void  hw_init(void);
 
+/* Wynik przeglądu banków w binie — używany przez try_stored_banks()
+ * i wybór slotu przy pełnym strojeniu. Musi być w nagłówku: Sloeber
+ * wstawia wygenerowane prototypy funkcji przed ciałem .ino, więc typedef
+ * zdefiniowany w .ino byłby tam jeszcze nieznany. */
+typedef struct {
+    bool   any;         /* co najmniej jeden zmierzony bank */
+    int8_t best_bank;   /* najlepszy zmierzony bank, -1 = brak */
+    int8_t worst_bank;  /* najgorszy zmierzony bank, -1 = brak */
+    int8_t empty_bank;  /* pierwszy pusty slot, -1 = brak */
+} bank_search_t;
+
 #endif /* ATU_500_H_ */
