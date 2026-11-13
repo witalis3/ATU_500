@@ -110,6 +110,15 @@
  *   	  wersji (FW_DATE), zamiast "ATU-500"; 1,5 s zamiast 0,5 s
  *   	- FREQ_CAL_FACTOR skalibrowany na 0.999841 (nośna 7.024 MHz zgodna
  *   	  ze wskazaniem radia); auto-load binu działa raz na nadawanie
+ *   2.0 WIP cd.6 (2026-11-13)
+ *   	- górna linia LCD (show_pwr): pole mocy zawsze 4 znaki
+ *   	  ("0.00", "12.3", " 100") przez print_power_w(); wcześniej
+ *   	  4-znakowa moc + spacja po znaczniku bypassu dawały 17 znaków
+ *   	  na 16-kolumnową linię — w RX (moc 0.00) gubiła się ostatnia
+ *   	  litera pola ("pF" → "p", "uH" → "u"), a przy mocy >= 100 W
+ *   	  (3 znaki) całe pole przesuwało się o kolumnę. Usunięta
+ *   	  dodatkowa spacja po znaczniku bypassu: "W" stoi teraz zawsze
+ *   	  w kolumnie 8, pole Ls/Cp/freq w kolumnach 10..15
  */
 
 #define DEBUG
@@ -134,8 +143,8 @@ static const uint16_t IND_NH[7] PROGMEM = { 50, 100, 220, 450, 1000, 2200, 4400 
 /* Wersja firmware i data wersji — pokazywane na LCD przy starcie:
  * górna linia = FW_VERSION, dolna = FW_DATE. Utrzymywać zgodnie
  * z ostatnim wpisem w "Historii zmian" na górze tego pliku. */
-#define FW_VERSION  "2.0 WIP cd.5"
-#define FW_DATE     "2026-11-12"
+#define FW_VERSION  "2.0 WIP cd.6"
+#define FW_DATE     "2026-11-13"
 /* Pomiar częstotliwości — Timer1 liczy impulsy T1 (D5) za dzielnikiem /8,
  * bramę odmierza Timer2 (przerwanie przepełnienia). Kalibracja z testów:
  * poprawka 0.999841 (dopasowana na 7.024 MHz, zgodna ze wskazaniem radia). */
@@ -2100,6 +2109,33 @@ buf[6] = '\0';
 lcd.print(buf); /* 6 znaków — mieści się w kolumnach 10..15 */
 }
 
+/* Wypisz moc jako pole ZAWSZE 4-znakowe: "0.00", "12.3", " 100".
+ * Stała szerokość jest konieczna, bo linia ma 16 znaków:
+ * 4 ("PWR=") + 4 (moc) + 1 ("W") + 1 (znacznik bypassu) + 6 (Ls/Cp
+ * albo freq). Przy 4-znakowej mocy i dodatkowej spacji po "W" linia
+ * miała 17 znaków — ostatnia litera pola (F w "pF", H w "uH") wypadała
+ * poza ekran, a przy mocy >= 100 W (3 znaki) całe pole przesuwało się
+ * o jedną kolumnę. Drukujemy z liczby całkowitej (dziesiątki W), żeby
+ * zaokrąglenie w Print::print(float) nie dało 5 znaków, np. "10.00". */
+static void print_power_w(float p_w) {
+	uint16_t d = (uint16_t) (p_w * 10.0f + 0.5f);	/* dziesiąte części W */
+	if (d >= 1000) {				/* 100 W i więcej — bez kropki */
+		if (d < 10000)
+			lcd.print(' ');			/* 3 cyfry dopełnione do 4 */
+		lcd.print((int) (d / 10));
+	} else if (d >= 100) {			/* 10.0 .. 99.9 W */
+		lcd.print((int) (d / 10));
+		lcd.print('.');
+		lcd.print((char) ('0' + d % 10));
+	} else {						/* < 10 W — dwie cyfry po kropce */
+		uint16_t c = (uint16_t) (p_w * 100.0f + 0.5f);
+		lcd.print((int) (c / 100));
+		lcd.print('.');
+		lcd.print((char) ('0' + (c / 10) % 10));
+		lcd.print((char) ('0' + c % 10));
+	}
+}
+
 void show_pwr(void) {
 /* Komunikat "Strojenie!" ma priorytet nad normalnym PWR. */
 if (need_tune_warning) {
@@ -2109,15 +2145,11 @@ if (need_tune_warning) {
 	float p_w = measure_power_w();
 	lcd.setCursor(0, 0);
 	lcd.print(F("PWR="));
-	if (p_w >= 100.0f)
-		lcd.print((int) p_w);
-	else if (p_w >= 10.0f)
-		lcd.print(p_w, 1);
-	else
-		lcd.print(p_w, 2);
+	print_power_w(p_w);
 	lcd.print(F("W"));
+	/* Znacznik bypassu zajmuje miejsce zaraz po "W" — bez dodatkowej
+	 * spacji, inaczej linia ma 17 znaków (patrz komentarz wyżej). */
 	lcd.print(bypass_flag ? F("_") : F(" "));
-	lcd.print(' ');
 	if (display_mode == 0) {
 		uint16_t cp_pf = compute_cp_pf(cap);
 		uint16_t ls_nh = compute_ls_nh(ind);

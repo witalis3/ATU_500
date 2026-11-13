@@ -88,10 +88,10 @@ $env:PATH = "D:\Sloeber443\arduinoPlugin\packages\arduino\tools\avr-gcc\7.3.0-at
 avr-size -C --mcu=atmega328p Release/ATU_500.elf
 ```
 
-### Aktualny stan pamięci (build z 2026-11-12)
+### Aktualny stan pamięci (build z 2026-11-13)
 
 ```
-Program:   28308 B (86.4% Full)   <-- 28026 B przed własnym licznikiem freq (2.0 WIP cd.4)
+Program:   28438 B (86.8% Full)   <-- 28026 B przed własnym licznikiem freq (2.0 WIP cd.4)
 Data:        629 B (30.7% Full)   <-- było 1649 B (80.5%) przed optymalizacją
 ```
 
@@ -103,12 +103,20 @@ po bootloaderze:
 
 W tym egzemplarzu **nie używa się bootloadera** (wgrywanie ISP przez Pololu /
 STK500v2), więc całe 32 kB jest do dyspozycji aplikacji — obecnie wolne
-**~4,4 kB** flasha. Gdyby ktoś wgrał bootloader Arduino, od 32 768 B trzeba
+**~4,3 kB** flasha. Gdyby ktoś wgrał bootloader Arduino, od 32 768 B trzeba
 odjąć 512 B (optiboot) lub 2 048 B (stary ATmegaBOOT); `avr-size` nadal
 liczyłby procent od 32 768 B, czyli **zawyżałby zapas** (86% zamiast ~92%).
 
 Nagłówek LCD przy starcie: górna linia = `FW_VERSION`, dolna = `FW_DATE`
 (definicje w `ATU_500.ino`, aktualizować razem z „Historią zmian").
+
+**Górna linia LCD ma dokładnie 16 znaków** (`show_pwr()`) i nie wolno jej
+przekroczyć: `PWR=` (4) + moc **zawsze 4 znaki** (`print_power_w`: `0.00`,
+`12.3`, ` 100`) + `W` (kolumna 8) + znacznik bypassu (`_` albo spacja) +
+pole 6 znaków (Ls/Cp w trybie 0, częstotliwość w trybie 1 — kolumny 10..15).
+Nie dodawać spacji przed polem — 17. znak nie mieści się na ekranie i ginie
+ostatnia litera jednostki („pF" → „p", „uH" → „u"), a przy mocy ≥ 100 W
+(3 cyfry) całe pole przesuwa się o kolumnę.
 
 **Wiarygodny jest tylko `.\build.ps1 -Clean`.** Buildy przyrostowe z LTO
 potrafią podać zawyżony rozmiar `Data` (np. 637 B zamiast 629 B) — różnica
