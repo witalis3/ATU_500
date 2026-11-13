@@ -4,14 +4,19 @@ Kontekst projektu dla asystenta AI (OpenCode). Czytaj ten plik przed każdą zmi
 
 ## Czym jest projekt
 
-Automatyczna skrzynka antenowa (ATU) 500 W na **Arduino Nano**, inspirowana ATU-100 N7DDC
-oraz algorytmem strojenia K6JCA. Kod w C++ pod AVR, budowany przez **Sloeber** (Eclipse CDT).
+Automatyczna skrzynka antenowa (ATU) 500 W na **ATmega328P** — goła kość
+**wlutowana bezpośrednio w PCB sterownika** (nie ma modułu Arduino Nano ani
+konwertera USB). Inspirowana ATU-100 N7DDC oraz algorytmem strojenia K6JCA.
+Kod w C++ pod AVR, budowany przez **Sloeber** (Eclipse CDT).
 
-- **Płytka:** klon Arduino Nano, ATmega328P, 16 MHz, 5 V
-- **Bootloader:** Old Bootloader → `avrdude` wymaga `-b 57600`
-- **Konwerter USB:** CH340, port z `.sproject`: `COM14` (sprawdź aktualny)
-- **Programator:** Atmel STK500
-- **Sloeber:** `D:\Sloeber443`, Arduino AVR core `1.8.6`
+- **Procesor:** ATmega328P, 16 MHz, 5 V — na PCB, bez modułu Nano
+- **Bootloader:** **brak** — programowanie **wyłącznie ISP**; nie ma portu
+  serial/CH340 do wgrywania przez bootloader
+- **Programator:** Pololu USB AVR Programmer v2.1 — **Programming Port**,
+  obecnie `COM14` (numeracja może się zmienić, sprawdzaj)
+- **Sloeber:** `D:\Sloeber443`, Arduino AVR core `1.8.6` (płytka wybrana
+  w projekcie = Arduino Nano tylko dla F_CPU 16 MHz i wariantu pinów;
+  **„Upload Sketch" nie jest używane** — patrz sekcja o wgrywaniu)
 
 **Stan:** 2.0 WIP — przebudowa trybu AUTO: **bank = slot anteny** (0..2),
 zapamiętywanie banku per pasmo w EEPROM, automatyczne szukanie innej anteny
@@ -26,7 +31,7 @@ przy SWR ≥ 3.0 (patrz `git log` i nagłówek `ATU_500.ino`, wpis `2.0 WIP cd.`
 | `atu_tune.cpp/.h` | Algorytm strojenia K6JCA, niezależny od Arduino (komunikacja przez strukturę `atu_hw_t`) |
 | `atu_eeprom.cpp/.h` | Zapis/odczyt ustawień i banków w EEPROM |
 | `Release/` | Katalog budowania Sloebera (makefile, obiekty, `.elf`, `.hex`) — **nie commitowany** |
-| `build.ps1` | Build / `-Clean` / `-Upload` z terminala (odtwarza HEX/EEP i podaje `avr-size`) |
+| `build.ps1` | Build / `-Clean` / `-Upload` (ISP przez Pololu) z terminala — odtwarza HEX/EEP, podaje `avr-size` |
 | `tools/eep_dump.py` | Analiza zrzutu EEPROM (binarny lub Intel HEX) → raport: banki = sloty anten, `last_bin`, `last_bank`, `bootcount`, walidacja |
 | `docs/notatki-deepseek.txt` | Archiwum notatek z sesji DeepSeek (zastąpione przez ten plik) |
 
@@ -59,7 +64,7 @@ Używaj gotowego skryptu:
 ```powershell
 .\build.ps1              # build przyrostowy + HEX/EEP + rozmiar
 .\build.ps1 -Clean       # pełny rebuild od zera
-.\build.ps1 -Upload       # build + wgranie (auto-detekcja CH340)
+.\build.ps1 -Upload      # build + wgranie ISP (auto-detekcja Programming Port Pololu)
 .\build.ps1 -Upload -Port COM5
 ```
 
@@ -95,17 +100,17 @@ Program:   28438 B (86.8% Full)   <-- 28026 B przed własnym licznikiem freq (2.
 Data:        629 B (30.7% Full)   <-- było 1649 B (80.5%) przed optymalizacją
 ```
 
-**Procenty `avr-size` liczone są do CAŁEJ pamięci kostki**, nie do obszaru
-po bootloaderze:
+**Procenty `avr-size` liczone są do CAŁEJ pamięci kostki** i w tym projekcie
+są **rzeczywistym** zużyciem, bo **nie ma bootloadera** (całe flash jest
+aplikacji):
 
 - `Program` → `.text + .data` w odniesieniu do **32 768 B** flasha,
 - `Data` → `.data + .bss + .noinit` w odniesieniu do **2 048 B** SRAM.
 
-W tym egzemplarzu **nie używa się bootloadera** (wgrywanie ISP przez Pololu /
-STK500v2), więc całe 32 kB jest do dyspozycji aplikacji — obecnie wolne
-**~4,3 kB** flasha. Gdyby ktoś wgrał bootloader Arduino, od 32 768 B trzeba
-odjąć 512 B (optiboot) lub 2 048 B (stary ATmegaBOOT); `avr-size` nadal
-liczyłby procent od 32 768 B, czyli **zawyżałby zapas** (86% zamiast ~92%).
+Obecnie wolne **~4,3 kB** flasha. Gdyby kiedyś wkładać kość z bootloaderem
+Arduino, od 32 768 B trzeba odjąć 512 B (optiboot) lub 2 048 B (stary
+ATmegaBOOT); `avr-size` nadal liczyłby procent od 32 768 B, czyli
+**zawyżałby zapas** (86% zamiast ~92%).
 
 Nagłówek LCD przy starcie: górna linia = `FW_VERSION`, dolna = `FW_DATE`
 (definicje w `ATU_500.ino`, aktualizować razem z „Historią zmian").
@@ -238,7 +243,7 @@ Zasady, które wynikają z błędów z 2026-11-12:
 skali: `f = raw × FREQ_DIVIDER / brama × FREQ_CAL_FACTOR`. Ponieważ brama jest
 podstawiona do wzoru, **zmiana długości bramy nie wymaga rekalibracji**
 (starsza wersja: brama 10,000 ms → teraz 10,240 ms, ta sama stała). Stała
-kompensuje kryształ Nano (~500 ppm, brama liczona z jego 16 MHz) i ew. błąd
+kompensuje kryształ ATmegi (~500 ppm, brama liczona z jego 16 MHz) i ew. błąd
 dzielnika — nie tor RF. Wartość 0.999841 dopasowana przez użytkownika
 (2026-11-12) na nośnej 7.024 MHz — zgadza się ze wskazaniem radia.
 
@@ -255,8 +260,8 @@ mediana + histereza).
 Podgląd zawartości EEPROM (w tym banków i `last_bank`):
 
 ```powershell
-# zrzut z chipa — nazywaj inaczej niż artefakt budowania!
-avrdude -c arduino -p atmega328p -P COM14 -b 57600 -U eeprom:r:eeprom_2026-11-12.eep:i
+# zrzut z chipa (ISP) — nazywaj inaczej niż artefakt budowania!
+avrdude -c stk500v2 -p atmega328p -P COM14 -b 115200 -U eeprom:r:eeprom_2026-11-12.eep:i
 python tools\eep_dump.py eeprom_2026-11-12.eep -o raport.txt
 ```
 
@@ -269,53 +274,77 @@ Skrypt sam wykrywa format (binarny / Intel HEX) i waliduje `last_bin`
 wskazuje istniejący wpis. Wpisy ze starym bitem 7 w Ls są wypisane
 w sekcji `UWAGA`.
 
-## Wgrywanie na Arduino Nano (Windows 11, PowerShell)
+## Wgrywanie (tylko ISP — programator Pololu, STK500v2)
 
-Najpierw wykryj port:
+**W kości nie ma bootloadera**, więc nie ma wgrywania po serialu: ani
+`-c arduino`, ani „Upload Sketch" w Sloeberze nie zadziała. Jedyna droga to
+**ISP przez programator Pololu**.
+
+Najprościej:
 
 ```powershell
-Get-CimInstance Win32_SerialPort | Select-Object DeviceID, Description
+.\build.ps1 -Upload              # auto-detekcja portu Programming Pololu
+.\build.ps1 -Upload -Port COM5   # ręcznie, gdy auto-detekcja zawiedzie
 ```
 
-Następnie (Old Bootloader = `57600`, `-D` = pomiń kasowanie EEPROM, żeby nie tracić zapisanych strojeń):
+Ręcznie (to samo, co robi skrypt):
 
 ```powershell
+Get-CimInstance Win32_SerialPort | Select-Object DeviceID, Description   # wykryj port
+
 avrdude -C "D:/Sloeber443/arduinoPlugin/packages/arduino/tools/avrdude/6.3.0-arduino17/etc/avrdude.conf" `
-  -v -patmega328p -carduino -P COM14 -b 57600 -D `
-  -Uflash:w:Release/ATU_500.hex:i
+  -p atmega328p -c stk500v2 -P COM14 -b 115200 `
+  -U flash:w:Release/ATU_500.hex:i
 ```
 
-**Ważne:** przy wgrywaniu przez bootloader (`-c arduino`) `-D` nadal jest wskazane
-(tyle, że i tak EEPROM chroni `EESAVE`, więc `-D` to już tylko druga linia obrony).
-Przy **ISP/STK500v2 `-D` jest błędem** — patrz sekcja Sloeber niżej.
+**Bez `-D`** — `-D` wstrzymuje *chip erase*, a przy ISP (STK500v2) nikt nie
+kasuje stron przed zapisem. Flash da się programować tylko z 1→0, więc strony
+wymagające 0→1 zostają stare. Objaw:
 
-## Wgrywanie ze Sloebera (programator Pololu USB AVR Programmer v2.1)
+```
+Warning: flash verification mismatch
+  device 0x02 != input 0x03 at addr 0x0003
+```
 
-Sprzęt: Pololu v2.1 wystawia **dwa** porty COM:
+(w kości siedział stary wsad). Bez `-D`: `28438 bytes of flash verified`.
+
+**EEPROM chroni sprzętowo `EESAVE`, nie `-D`:**
+
+- `hfuse = 0xD6` → bit3 EESAVE = 0 = **zapis EEPROM podczas chip erase zablokowany**.
+- Test: `avrdude -e` (chip erase) → odczyt EEPROM → **0 różnych bajtów**.
+- `lfuse = 0xFF`, `lock = 0xFF`.
+
+Zapasowo: przed każdym ryzykownym wgraniem można zrobić kopię
+`-U eeprom:r:Release\eeprom_backup.eep:i` i przywrócić `-U eeprom:w:...:i`
+(format Intel HEX — `:i`, nie `:r`; plik `.bin` nie zadziała z `:i`).
+
+### Porty programatora Pololu v2.1
+
+Pololu v2.1 wystawia **dwa** porty COM:
 
 | Port | Opis | Do czego |
 |---|---|---|
 | `COM14` | Pololu ... **Programming Port** | ISP przez programator (STK500v2) |
 | `COM15` | Pololu ... TTL Serial Port | zwykły UART do TX/RX płytki |
 
-Uwaga: numeracja portów zmienia się — sprawdzaj przez
-`Get-CimInstance Win32_SerialPort`, bo `COM14` bywał wcześniej portem CH340 Nano.
+Numeracja portów zmienia się — sprawdzaj przez
+`Get-CimInstance Win32_SerialPort`.
 
-**Dwie różne akcje w Sloeberze** (to najczęstsza pułapka):
+### Wgrywanie ze Sloebera
 
-- **„Upload Sketch"** (żółta strzałka na głównym pasku) → `-c{upload.protocol}`,
-  czyli dla Nano `-c arduino` (bootloader po serialu). Na porcie programatora
-  kończy się to `avrdude: programmer is not responding`.
-- **„Sloeber → Program"** (menu Sloeber, ewentualnie strzałka w górę na pasku
-  „Sloeber Extra tools") → `-c{protocol} {program.extra_params}` i **tego używać**
-  przy programatorze ISP.
+**Tylko menu „Sloeber → Program"** (ewentualnie strzałka w górę na pasku
+„Sloeber Extra tools") → `-c{protocol} {program.extra_params}`.
+
+**„Upload Sketch"** (żółta strzałka na głównym pasku) → `-c{upload.protocol}`,
+czyli dla wybranej płytki `-c arduino` (bootloader po serialu) — w tej kości
+nie ma bootloadera, więc skończy się to `avrdude: programmer is not responding`.
 
 Konfiguracja (jednorazowa):
 
 1. Plik `D:\Sloeber443\arduinoPlugin\packages\arduino\hardware\avr\1.8.6\externalprogrammers.txt`
    (czytany obok `programmers.txt`) definiuje programator `pololu_stk500v2`:
    `protocol=stk500v2`, `program.extra_params=-P{serial.port} -b115200`.
-   **Bez `-D`** — patrz niżej. Po zmianie tego pliku zrestartuj Sloebera.
+   **Bez `-D`** — patrz sekcja „Wgrywanie" wyżej. Po zmianie tego pliku zrestartuj Sloebera.
 2. Projekt → Properties → Arduino → **Upload protocol** = `Pololu USB AVR Programmer (STK500v2)`,
    **Port** = `COM14` (Programming Port).
 3. Wgrywanie: menu **Sloeber → Program**.
@@ -330,28 +359,7 @@ Efekt: edycja samego `*.txt` bywa ignorowana (stara definicja z `-D` żyła dale
 i trafiała do komendy mimo poprawionego pliku źródłowego).
 Poprawiaj **oba** pliki — źródłowy i `.sloeber.txt`.
 
-**Dlaczego bez `-D` przy ISP (sprawdzone empirycznie):**
-
-`-D` wstrzymuje *chip erase*. Przy bootloaderze Arduino to działa, bo bootloader
-sam kasuje strony przed zapisem. Przy ISP (STK500v2) nikt tego nie robi, a flash
-da się programować tylko z 1→0 — strony wymagające 0→1 zostają stare. Objaw:
-
-```
-Warning: flash verification mismatch
-  device 0x02 != input 0x03 at addr 0x0003
-```
-
-(w kośći siedział stary wsad). Bez `-D`: `25732 bytes of flash verified`.
-
-**EEPROM chroni sprzętowo `EESAVE`, nie `-D`:**
-
-- `hfuse = 0xD6` → bit3 EESAVE = 0 = **zapis EEPROM podczas chip erase zablokowany**.
-- Test: `avrdude -e` (chip erase) → odczyt EEPROM → **0 różnych bajtów**.
-- `lfuse = 0xFF`, `lock = 0xFF`.
-
-Zapasowo: przed każdym ryzykownym wgraniem można zrobić kopię
-`-U eeprom:r:Release\eeprom_backup.eep:i` i przywrócić `-U eeprom:w:...:i`
-(format Intel HEX — `:i`, nie `:r`; plik `.bin` nie zadziała z `:i`).
+**Dlaczego bez `-D` przy ISP** — patrz wyżej (w sekcji „Wgrywanie").
 
 Sprawdzone z terminala (avrdude 8.1, podmieniony w Sloeberze; stary config
 zachowany jako `etc/avrdude_org.conf`):

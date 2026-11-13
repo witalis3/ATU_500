@@ -3,8 +3,13 @@
 # Uzycie:
 #   .\build.ps1              # kompilacja przyrostowa + hex/eep + rozmiar
 #   .\build.ps1 -Clean       # pelny rebuild od zera
-#   .\build.ps1 -Upload      # kompilacja + wgranie na Arduino
+#   .\build.ps1 -Upload      # kompilacja + wgranie ISP (Pololu, STK500v2)
 #   .\build.ps1 -Upload -Port COM5
+#
+# Wgrywanie WYLACZNIE przez ISP: w kosci nie ma bootloadera (ATmega328P
+# wlutowana w PCB, bez modulu Nano i bez CH340), wiec -c arduino nie zadziala.
+# Nie uzywamy -D: przy ISP chip erase jest konieczny; EEPROM chroni EESAVE
+# (hfuse 0xD6), wiec zapisane strojenia ATU przezywaja wgranie.
 #
 # UWAGA: make.exe wywolujemy PELNA sciezka i NIE dodajemy katalogu tools\make
 # do PATH. Sloeber trzyma tam wlasny sh.exe — jesli make go znajdzie, potraktuje
@@ -63,16 +68,20 @@ Write-Host ""
 
 if ($Upload) {
     if (-not $Port) {
+        # Programator Pololu ma dwa porty: "Programming Port" (ISP) i "TTL Serial".
+        # Bierzemy ten pierwszy — TTL sluzy tylko do UART-u plytki.
         $dev = Get-CimInstance Win32_SerialPort -ErrorAction SilentlyContinue |
-               Where-Object { $_.Description -match 'CH340|USB-SERIAL|Arduino' } |
+               Where-Object { $_.Description -match 'Pololu.*Programming' } |
                Select-Object -First 1
-        if ($dev) { $Port = $dev.DeviceID } else { throw "Nie wykryto portu COM. Podaj -Port COMx" }
+        if ($dev) { $Port = $dev.DeviceID }
+        else { throw "Nie wykryto portu Programming programatora Pololu. Podaj -Port COMx" }
     }
 
     Write-Host ""
-    Write-Host "Wgrywanie na $Port (Old Bootloader, 57600)..." -ForegroundColor Cyan
-    # -D = nie kasuj EEPROM (zachowuje zapisane strojenia ATU)
-    & $AvrdudeExe -C $AvrdudeConf -v -patmega328p -carduino -P $Port -b 57600 -D `
+    Write-Host "Wgrywanie na $Port (ISP, Pololu/STK500v2, bez -D)..." -ForegroundColor Cyan
+    # Bez -D: przy ISP wymagany jest chip erase (flash programuje sie tylko 1->0).
+    # EEPROM chroni EESAVE w hfuse, wiec zapisane strojenia ATU zostaja.
+    & $AvrdudeExe -C $AvrdudeConf -v -patmega328p -cstk500v2 -P $Port -b 115200 `
         "-Uflash:w:$Hex`:i"
     if ($LASTEXITCODE -ne 0) { throw "avrdude nie powiodlo sie (exit $LASTEXITCODE)" }
     Write-Host "Wgrano pomyslnie." -ForegroundColor Green
