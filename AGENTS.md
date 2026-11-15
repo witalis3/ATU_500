@@ -342,7 +342,12 @@ Warning: flash verification mismatch
 
 - `hfuse = 0xD6` → bit3 EESAVE = 0 = **zapis EEPROM podczas chip erase zablokowany**.
 - Test: `avrdude -e` (chip erase) → odczyt EEPROM → **0 różnych bajtów**.
-- `lfuse = 0xFF`, `lock = 0xFF`.
+- `lfuse = 0xFF`, `hfuse = 0xD6`, `efuse = 0xFD`.
+- `lock = 0x3F` (odczyt 2026-11-15 przez STK500v2; wcześniej notowano `0xFF`).
+  Znaczące są bity 2..0 (LB2..LB0) = `111` = **brak blokady odczytu/zapisu**
+  flasha i EEPROM; wyższe bity (BLB) nie mają znaczenia, bo bootloadera nie ma.
+  `0x3F` zamiast `0xFF` to najpewniej nieodczytywane bity 7..6 — nie zmienia
+  zachowania (weryfikacja flasha i zapis EEPROM działają).
 
 Zapasowo: przed każdym ryzykownym wgraniem można zrobić kopię
 `-U eeprom:r:dumps/eeprom_backup.eep:i` i przywrócić `-U eeprom:w:...:i`
@@ -412,6 +417,14 @@ Sprawdzone 2026-11-15 (usbipd-win 5.3.0):
 **Stan 2026-11-15: działa** — `usbipd bind` (admin, `--force` przy ostrzeżeniu
 o `hhdusbh64`) → `usbipd attach --wsl --busid 6-4` → `./build.sh --upload`
 zapisało `28430 bytes of flash verified`, EEPROM przeżył (EESAVE).
+
+- **Płytka musi być zasilona** (`Vtarget` ≈ 5.0 V). Bez zasilania programator
+  odpowiada (`Firmware Version 2.10`), ale podaje `Vtarget : 1.2 V`, a `avrdude`
+  kończy `stk500v2_command(): command failed` / `initialization failed, rc=-1`
+  — to nie błąd portu ani uprawnień. Szybki test: `-U flash:v:build/ATU_500.hex:i`
+  (nic nie zapisuje) i `-v` w celu odczytu `Vtarget`.
+- Zrzut EEPROM po wgraniu 2026-11-15 (`dumps/eeprom_2026-11-15_po_wgraniu.*`)
+  potwierdził, że banki i `last_bank` przetrwały zapis flasha.
 
 - `attach` **nie przeżywa** restartu WSL/Windows — po `wsl --shutdown` trzeba
   `usbipd attach` ponownie (BUSID 6-4 dla tego samego gniazda USB).
