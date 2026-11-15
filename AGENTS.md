@@ -376,13 +376,25 @@ Instalacja raz, wymaga `sudo` (agent nie ma), potem odłączenie/przypięcie USB
 ```bash
 sudo cp tools/99-atu500-pololu.rules /etc/udev/rules.d/
 sudo udevadm control --reload-rules
-# (Windows) usbipd detach --busid 6-4 ; usbipd attach --wsl --busid 6-4
+sudo udevadm trigger --action=add --subsystem-match=tty   # albo usbipd detach/attach
 ls -l /dev/atu-isp /dev/atu-ttl     # MODE=0666 -> działa też sesja agenta bez dialout
 ```
 
 Reguła dopasowuje `ATTRS{idVendor}=="1ffb"`, `idProduct=="00bb"` i numer
-interfejsu (`01` / `03`) — bez tego oba interfejsy mają identyczny
-`ID_MODEL`, a numeracja `ttyACM*` zależy od kolejności przypinania.
+interfejsu z **`ENV{ID_USB_INTERFACE_NUM}`** (`01` / `03`) — bez tego oba
+interfejsy mają identyczny `ID_MODEL`, a numeracja `ttyACM*` zależy od
+kolejności przypinania.
+
+**Pułapka (2026-11-15): `ATTRS{bInterfaceNumber}` NIE działa.** udev wymaga,
+żeby **wszystkie** `ATTRS{...}` z jednej reguły pasowały do **tego samego**
+urządzenia nadrzędnego: `bInterfaceNumber` jest na węźle interfejsu
+(`1-1:1.1`), a `idVendor`/`idProduct` na węźle urządzenia (`1-1`) — żaden
+wspólny przodek nie ma obu i reguła po cichu nie pasuje. Objaw:
+`udevadm test -v /sys/class/tty/ttyACM0` pokazuje
+`ATTRS{bInterfaceNumber}=="01": Cannot read sysfs attribute` na poziomie `1-1`.
+Dlatego numer interfejsu bierzemy z `ENV{ID_USB_INTERFACE_NUM}` (ustawia go
+wbudowany `usb_id` w `60-serial.rules`, a nasz plik `99-*` idzie później).
+
 `MODE=0666` jest celowe: usługa OpenCode startuje z WSL przed `usermod`
 i nie ma grupy `dialout`; alternatywa to `MODE=0660` + praca po `su - $USER`.
 

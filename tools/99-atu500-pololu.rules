@@ -3,19 +3,27 @@
 # Pololu USB AVR Programmer v2.1 (VID:PID 1ffb:00bb) w WSL.
 # Programator ma DWA interfejsy CDC-ACM o tym samym VID:PID, wiec rozroznic
 # je mozna tylko po numerze interfejsu USB:
-#   bInterfaceNumber 01 = Programming Port (ISP, STK500v2)  -> /dev/atu-isp
-#   bInterfaceNumber 03 = TTL Serial Port (UART plytki)     -> /dev/atu-ttl
+#   numer interfejsu 01 = Programming Port (ISP, STK500v2)  -> /dev/atu-isp
+#   numer interfejsu 03 = TTL Serial Port (UART plytki)     -> /dev/atu-ttl
 #
 # Instalacja (raz, wymaga sudo):
 #   sudo cp tools/99-atu500-pololu.rules /etc/udev/rules.d/
 #   sudo udevadm control --reload-rules
-#   # nastepnie odlacz i przypnij urzadzenie ponownie:
-#   #   (Windows) usbipd detach --busid 6-4 ; usbipd attach --wsl --busid 6-4
+#   sudo udevadm trigger --action=add --subsystem-match=tty
+#   # albo po prostu odlacz/przypnij programator (usbipd detach/attach)
 # Sprawdzenie: ls -l /dev/atu-isp /dev/atu-ttl
+#
+# UWAGA (sprawdzone 2026-11-15): NIE uzywac ATTRS{bInterfaceNumber}.
+# udev wymaga, aby WSZYSTKIE ATTRS{...} z jednej reguly pasowaly do TEGO
+# SAMEGO urzadzenia nadrzednego. bInterfaceNumber jest na wezle interfejsu
+# USB (1-1:1.1), a idVendor/idProduct na wezle urzadzenia (1-1) — żaden
+# wspólny przodek nie ma obu, wiec regula nigdy nie pasuje. Zamiast tego
+# uzywamy wlasciwosci ENV{ID_USB_INTERFACE_NUM}, ktora ustawia wbudowany
+# usb_id w 60-serial.rules (nasz plik 99 jest przetwarzany pozniej).
 #
 # MODE=0666 daje dostep takze usludze OpenCode (sesja agenta startuje przed
 # usermod i nie ma grupy dialout); alternatywa: MODE=0660 + GROUP=dialout
 # i praca w powloce po `su - $USER`.
 
-SUBSYSTEM=="tty", ATTRS{idVendor}=="1ffb", ATTRS{idProduct}=="00bb", ATTRS{bInterfaceNumber}=="01", MODE="0666", GROUP="dialout", SYMLINK+="atu-isp"
-SUBSYSTEM=="tty", ATTRS{idVendor}=="1ffb", ATTRS{idProduct}=="00bb", ATTRS{bInterfaceNumber}=="03", MODE="0666", GROUP="dialout", SYMLINK+="atu-ttl"
+SUBSYSTEM=="tty", SUBSYSTEMS=="usb", ATTRS{idVendor}=="1ffb", ATTRS{idProduct}=="00bb", ENV{ID_USB_INTERFACE_NUM}=="01", MODE="0666", GROUP="dialout", SYMLINK+="atu-isp"
+SUBSYSTEM=="tty", SUBSYSTEMS=="usb", ATTRS{idVendor}=="1ffb", ATTRS{idProduct}=="00bb", ENV{ID_USB_INTERFACE_NUM}=="03", MODE="0666", GROUP="dialout", SYMLINK+="atu-ttl"
