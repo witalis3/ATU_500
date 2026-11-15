@@ -44,6 +44,13 @@ arduino-cli lib install "LiquidCrystal I2C" Bounce2 "Adafruit MCP23017 Arduino L
 ```
 
 Po buildzie skrypt wypisuje zajętość pamięci (szczegóły niżej).
+Artefakty trafiają do `build/` (nie commitowane).
+
+Kod można **oglądać** w Sloeberze 4.4.3 na Windows przez `U:` →
+`\\wsl.localhost\Ubuntu` (projekt: `U:\home\witek\projekty\ATU_500`), ale
+**nie buduj w nim** — `Build Automatically` wyłączone, a `Release/` jest
+zarezerwowany dla Sloebera i `build.sh` go nie dotyka. Szczegóły: `AGENTS.md`
+→ „Sloeber (Windows) — tylko do oglądania kodu”.
 
 ## Pamięć — jak czytać `avr-size`
 
@@ -79,19 +86,26 @@ Ekran startowy pokazuje wersję (górna linia) i datę wersji (dolna linia) —
 Pololu USB AVR Programmer v2.1 (*Programming Port*, `-c stk500v2`).
 
 ```bash
-./build.sh --upload                 # auto-detekcja /dev/ttyACM*
-./build.sh --upload -p /dev/ttyACM0
+./build.sh --upload                 # auto-detekcja /dev/atu-isp (udev) lub /dev/ttyACM*
+./build.sh --upload -p /dev/atu-isp
 ```
 
 W WSL programator trzeba najpierw przypiąć z Windows (`usbipd-win`):
 
 ```powershell
 usbipd list
-usbipd bind --busid 2-1
-usbipd attach --wsl --busid 2-1     # Programming Port
+usbipd bind --busid 6-4             # raz na port fizyczny, PowerShell jako admin
+usbipd attach --wsl --busid 6-4     # Programming Port
 ```
 
-Użytkownik musi być w grupie `dialout` (`sudo usermod -aG dialout $USER`).
+Stałe nazwy i uprawnienia daje reguła udev (instalacja raz, `sudo`):
+
+```bash
+sudo cp tools/99-atu500-pololu.rules /etc/udev/rules.d/
+sudo udevadm control --reload-rules
+# potem odłącz i przypnij programator ponownie (usbipd detach + attach)
+ls -l /dev/atu-isp /dev/atu-ttl     # MODE=0666, bez potrzeby grupy dialout
+```
 
 **Bez `-D`** — przy ISP wymagany jest *chip erase* (flash programuje się tylko
 z 1→0). EEPROM chroni sprzętowo `EESAVE` (hfuse `0xD6`), więc zapisane
@@ -99,14 +113,14 @@ strojenia przeżywają wgranie. Ręcznie:
 
 ```bash
 avrdude -C ~/.arduino15/packages/arduino/tools/avrdude/6.3.0-arduino17/etc/avrdude.conf \
-  -p atmega328p -c stk500v2 -P /dev/ttyACM0 -b 115200 \
-  -U flash:w:Release/ATU_500.hex:i
+  -p atmega328p -c stk500v2 -P /dev/atu-isp -b 115200 \
+  -U flash:w:build/ATU_500.hex:i
 ```
 
 ## Podgląd EEPROM
 
 ```bash
-avrdude -c stk500v2 -p atmega328p -P /dev/ttyACM0 -b 115200 \
+avrdude -c stk500v2 -p atmega328p -P /dev/atu-isp -b 115200 \
   -U eeprom:r:dumps/eeprom_2026-11-15.eep:i
 python3 tools/eep_dump.py dumps/eeprom_2026-11-15.eep -o dumps/raport.txt
 ```

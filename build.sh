@@ -3,9 +3,11 @@
 #
 # Uzycie:
 #   ./build.sh                 # kompilacja przyrostowa + hex/eep + rozmiar
-#   ./build.sh --clean         # pelny rebuild od zera (usuwa Release/)
+#   ./build.sh --clean         # pelny rebuild od zera (usuwa build/)
 #   ./build.sh --upload        # kompilacja + wgranie ISP (Pololu, STK500v2)
 #   ./build.sh --upload -p /dev/ttyACM0
+#
+# Artefakty ida do build/ — Release/ zostaje dla Sloebera (Windows, przez U:).
 #
 # Toolchain: arduino-cli + rdzen arduino:avr@1.8.6 (avr-gcc 7.3.0-atmel3.6.1,
 # ten sam, ktorego uzywal Sloeber — dzieki temu rozmiary sa porownywalne).
@@ -19,14 +21,17 @@
 #   usbipd list
 #   usbipd bind --busid X-Y
 #   usbipd attach --wsl --busid X-Y     # X-Y = Programming Port
-# Po przypieciu port to zwykle /dev/ttyACM0. Uzytkownik musi byc w grupie
-# dialout (sudo usermod -aG dialout $USER, potem re-login WSL).
+# Po przypieciu: regula udev tools/99-atu500-pololu.rules daje stala nazwe
+# /dev/atu-isp (Programming) i /dev/atu-ttl (UART plytki) + MODE=0666.
+# Bez tej reguly skrypt szuka /dev/ttyACM* i bierze najnizszy numer interfejsu.
 
 set -euo pipefail
 
 FQBN="arduino:avr:nano:cpu=atmega328"
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-BUILD_DIR="$PROJECT_DIR/Release"
+# Osobny katalog niz Release/ — tam buduje Sloeber (Windows, przez U:),
+# wiec oba narzedzia nie nadpisuja sobie obiektow ani makefile'a.
+BUILD_DIR="$PROJECT_DIR/build"
 ELF="$BUILD_DIR/ATU_500.ino.elf"
 HEX="$BUILD_DIR/ATU_500.hex"
 EEP="$BUILD_DIR/ATU_500.eep"
@@ -88,6 +93,13 @@ if [ "$UPLOAD" = "1" ]; then
 	if [ -z "$AVRDUDE_DIR" ]; then
 		echo "Brak avrdude z rdzenia arduino:avr (arduino-cli core install arduino:avr@1.8.6)" >&2
 		exit 1
+	fi
+
+	if [ -z "$PORT" ]; then
+		# Stala nazwa z reguly udev (tools/99-atu500-pololu.rules) — najpewniejsza.
+		if [ -e /dev/atu-isp ]; then
+			PORT=/dev/atu-isp
+		fi
 	fi
 
 	if [ -z "$PORT" ]; then

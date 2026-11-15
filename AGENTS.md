@@ -15,11 +15,13 @@ którego używał Sloeber, więc rozmiary `avr-size` są porównywalne z histori
 - **Bootloader:** **brak** — programowanie **wyłącznie ISP**; nie ma portu
   serial/CH340 do wgrywania przez bootloader
 - **Programator:** Pololu USB AVR Programmer v2.1 — **Programming Port**;
-  w WSL jako `/dev/ttyACM*` po `usbipd attach` (patrz sekcja o wgrywaniu)
+  w WSL jako `/dev/atu-isp` (reguła udev), po `usbipd attach` z Windows
+  (patrz sekcja o wgrywaniu)
 - **Środowisko:** WSL2 Ubuntu 26.04, projekt na ext4 (`~/projekty/ATU_500`),
   `arduino-cli` 1.6.0 w `~/.local/bin`, rdzeń w `~/.arduino15`,
-  biblioteki w `~/Arduino/libraries`. Sloeber/Eclipse **nie jest już używany**
-  (pliki `.cproject`/`.project`/`.sproject` zostały jako relikt — nie ruszać)
+  biblioteki w `~/Arduino/libraries`. Sloeber 4.4.3 (**Windows**) jest
+  używany **tylko do oglądania** kodu przez `U:` — buduje wyłącznie
+  `./build.sh` (patrz sekcja „Sloeber")
 
 **Stan:** 2.0 WIP — przebudowa trybu AUTO: **bank = slot anteny** (0..2),
 zapamiętywanie banku per pasmo w EEPROM, automatyczne szukanie innej anteny
@@ -33,10 +35,11 @@ przy SWR ≥ 3.0 (patrz `git log` i nagłówek `ATU_500.ino`, wpis `2.0 WIP cd.`
 | `ATU_500.h` | Piny, stałe czasowe, deklaracje funkcji publicznych z `.ino` |
 | `atu_tune.cpp/.h` | Algorytm strojenia K6JCA, niezależny od Arduino (komunikacja przez strukturę `atu_hw_t`) |
 | `atu_eeprom.cpp/.h` | Zapis/odczyt ustawień i banków w EEPROM |
-| `Release/` | Katalog budowania `arduino-cli` (obiekty, `.elf`, `.hex`, `.eep`) — **nie commitowany** |
+| `build/` | Katalog budowania `arduino-cli` (obiekty, `.elf`, `.hex`, `.eep`) — **nie commitowany** |
+| `Release/` | Katalog budowania **Sloebera** (Windows, przez `U:`); nieużywany przez `build.sh` — nie commitowany |
 | `build.sh` | Build / `--clean` / `--upload` (ISP przez Pololu) z terminala — odtwarza HEX/EEP, podaje `avr-size` |
 | `tools/eep_dump.py` | Analiza zrzutu EEPROM (binarny lub Intel HEX) → raport: banki = sloty anten, `last_bin`, `last_bank`, `bootcount`, walidacja |
-| `dumps/` | Zrzuty EEPROM/flasha z chipa (`eeprom_YYYY-MM-DD.*`, raporty `eep_dump.py`) — **poza `Release/`**, bo build je kasuje; katalog nie jest commitowany |
+| `dumps/` | Zrzuty EEPROM/flasha z chipa (`eeprom_YYYY-MM-DD.*`, raporty `eep_dump.py`) — **poza katalogiem build**, bo `--clean` je kasuje; katalog nie jest commitowany |
 
 Biblioteki: `LiquidCrystal_I2C` (LCD 16x2, I2C 0x27), `Adafruit_MCP23X08` (ekspandery MCP, magistrala I2C),
 `Bounce2` (debounce przycisków). Instalacja (raz, wersje sprawdzone 2026-11-15):
@@ -66,7 +69,9 @@ brama 10,24 ms). Nie dodawać jej ponownie (kolizja `TIMER2_COMPA`).
    - Funkcje `static` w `.ino` bywają problematyczne przy łączeniu — patrz komentarz w `ATU_500.h` (`update_leds`).
 3. **Konfiguracja budowania:** build bierze **wszystkie** `.ino`/`.cpp`/`.h`
    z katalogu szkicu, więc nowy plik źródłowy wystarczy dodać do katalogu.
-   Nie modyfikuj `.cproject` / `.project` / `.sproject` — to relikt Sloebera.
+   `.cproject` / `.project` / `.sproject` / `.settings/` to konfiguracja
+   Sloebera (używany **tylko do oglądania** kodu, patrz niżej) — nie buduj
+   przez niego i nie poprawiaj ich ręcznie.
    Nowe biblioteki: `arduino-cli lib install "<nazwa>"` (i dopisz wersję wyżej).
 4. **Historia wersji:** po zmianach funkcjonalnych dopisz wpis w nagłówku `ATU_500.ino`
    (sekcja „Historia zmian”, format `1.9 (RRRR-MM-DD)` + lista zmian).
@@ -77,9 +82,9 @@ Używaj gotowego skryptu:
 
 ```bash
 ./build.sh                 # build przyrostowy + HEX/EEP + rozmiar
-./build.sh --clean         # pełny rebuild od zera (rm -rf Release)
+./build.sh --clean         # pełny rebuild od zera (rm -rf build)
 ./build.sh --upload        # build + wgranie ISP (auto-detekcja Programming Port Pololu)
-./build.sh --upload -p /dev/ttyACM0
+./build.sh --upload -p /dev/atu-isp
 ```
 
 Instalacja toolchainu (jednorazowo, bez `sudo` — wszystko w katalogu domowym):
@@ -99,13 +104,14 @@ Ręcznie (gdy trzeba):
 
 ```bash
 arduino-cli compile --fqbn arduino:avr:nano:cpu=atmega328 --warnings none \
-    --build-path Release .
-avr-objcopy -O ihex -R .eeprom Release/ATU_500.ino.elf Release/ATU_500.hex
+    --build-path build .
+avr-objcopy -O ihex -R .eeprom build/ATU_500.ino.elf build/ATU_500.hex
 ```
 
 `--warnings none` = odpowiednik `-w`, którego używał Sloeber (kod ma dużo
-rzutowań `(float)`, ostrzeżenia tylko szumią). `--build-path Release` trzyma
-artefakty poza `.gitignore`-owanym katalogiem domowym.
+rzutowań `(float)`, ostrzeżenia tylko szumią). `--build-path build` trzyma
+artefakty poza `.gitignore`-owanym katalogiem domowym. **`Release/` jest
+zarezerwowany dla Sloebera** — `build.sh` go nie dotyka.
 
 ### Aktualny stan pamięci (build z 2026-11-15, `arduino-cli` 1.6.0)
 
@@ -146,7 +152,7 @@ ostatnia litera jednostki („pF" → „p", „uH" → „u"), a przy mocy ≥ 
 
 **Wiarygodny jest tylko `./build.sh --clean`.** Buildy przyrostowe z LTO
 potrafią podać zawyżony rozmiar `Data` (w Sloeberze np. 637 B zamiast 629 B) —
-różnica to pozostałości po poprzedniej wersji w `Release/`.
+różnica to pozostałości po poprzedniej wersji w `build/`.
 
 Zapas na stos: ~1324 B (2048 − 724). Wcześniejsze restarty (przy 80.5%) były
 najprawdopodobniej przepełnieniem stosu — po optymalizacji ten powód powinien
@@ -291,9 +297,9 @@ python3 tools/eep_dump.py dumps/eeprom_2026-11-15.eep -o dumps/raport.txt
 (`avrdude` z rdzenia: `~/.arduino15/packages/arduino/tools/avrdude/6.3.0-arduino17/bin/avrdude`
 + `-C .../etc/avrdude.conf`; albo systemowy z `sudo apt install avrdude`.)
 
-**Build nadpisuje `Release/ATU_500.eep`** (objcopy z `.elf`, pusty obraz) —
+**Build nadpisuje `build/ATU_500.eep`** (objcopy z `.elf`, pusty obraz) —
 nie trzymaj tam zrzutów z chipa. Zrzuty trzymaj w `dumps/` pod datą
-(`eeprom_YYYY-MM-DD.eep`) i nie polegaj na `Release/`, bo `--clean` go kasuje.
+(`eeprom_YYYY-MM-DD.eep`) i nie polegaj na `build/`, bo `--clean` go kasuje.
 
 Skrypt sam wykrywa format (binarny / Intel HEX) i waliduje `last_bin`
 (dozwolony też bin Band Data `101+pasmo`) oraz to, czy `last_bank`
@@ -308,17 +314,17 @@ w sekcji `UWAGA`. Działa na `python3` z Ubuntu (sprawdzone: 3.14).
 Najprościej:
 
 ```bash
-./build.sh --upload                 # build + wgranie, auto-detekcja /dev/ttyACM*
-./build.sh --upload -p /dev/ttyACM0 # ręcznie, gdy auto-detekcja zawiedzie
+./build.sh --upload                 # build + wgranie, /dev/atu-isp (udev) lub /dev/ttyACM*
+./build.sh --upload -p /dev/atu-isp # ręcznie, gdy auto-detekcja zawiedzie
 ```
 
 Ręcznie (to samo, co robi skrypt):
 
 ```bash
-ls /dev/ttyACM*                     # wykryj port (programator Pololu = CDC ACM)
+ls -l /dev/atu-isp                  # stała nazwa z reguły udev (albo /dev/ttyACM*)
 avrdude -C ~/.arduino15/packages/arduino/tools/avrdude/6.3.0-arduino17/etc/avrdude.conf \
-  -p atmega328p -c stk500v2 -P /dev/ttyACM0 -b 115200 \
-  -U flash:w:Release/ATU_500.hex:i
+  -p atmega328p -c stk500v2 -P /dev/atu-isp -b 115200 \
+  -U flash:w:build/ATU_500.hex:i
 ```
 
 **Bez `-D`** — `-D` wstrzymuje *chip erase*, a przy ISP (STK500v2) nikt nie
@@ -354,10 +360,26 @@ usbipd bind --busid 6-4                       # raz na dany port fizyczny — WY
 usbipd attach --wsl --busid 6-4               # Programming Port = ISP (admin niepotrzebny)
 ```
 
-| Interfejs | W WSL | Do czego |
-|---|---|---|
-| Pololu ... **Programming Port** | `/dev/ttyACM0` | ISP przez programator (STK500v2) |
-| Pololu ... TTL Serial Port | `/dev/ttyACM1` | zwykły UART do TX/RX płytki (`Serial`, monitor) |
+| Interfejs | W WSL | Stała nazwa (udev) | Do czego |
+|---|---|---|---|
+| Pololu ... **Programming Port** | `/dev/ttyACM0` | **`/dev/atu-isp`** | ISP przez programator (STK500v2) |
+| Pololu ... TTL Serial Port | `/dev/ttyACM1` | **`/dev/atu-ttl`** | zwykły UART do TX/RX płytki (`Serial`, monitor) |
+
+**Reguła udev — stałe nazwy i uprawnienia** (`tools/99-atu500-pololu.rules`).
+Instalacja raz, wymaga `sudo` (agent nie ma), potem odłączenie/przypięcie USB:
+
+```bash
+sudo cp tools/99-atu500-pololu.rules /etc/udev/rules.d/
+sudo udevadm control --reload-rules
+# (Windows) usbipd detach --busid 6-4 ; usbipd attach --wsl --busid 6-4
+ls -l /dev/atu-isp /dev/atu-ttl     # MODE=0666 -> działa też sesja agenta bez dialout
+```
+
+Reguła dopasowuje `ATTRS{idVendor}=="1ffb"`, `idProduct=="00bb"` i numer
+interfejsu (`01` / `03`) — bez tego oba interfejsy mają identyczny
+`ID_MODEL`, a numeracja `ttyACM*` zależy od kolejności przypinania.
+`MODE=0666` jest celowe: usługa OpenCode startuje z WSL przed `usermod`
+i nie ma grupy `dialout`; alternatywa to `MODE=0660` + praca po `su - $USER`.
 
 Sprawdzone 2026-11-15 (usbipd-win 5.3.0):
 
@@ -405,19 +427,47 @@ Sprawdzenie łączności (nic nie zapisuje):
 
 ```bash
 avrdude -C ~/.arduino15/packages/arduino/tools/avrdude/6.3.0-arduino17/etc/avrdude.conf \
-  -c stk500v2 -p atmega328p -P /dev/ttyACM0 -b 115200 -U signature:r:-:h
+  -c stk500v2 -p atmega328p -P /dev/atu-isp -b 115200 -U signature:r:-:h
 # 0x1E 0x95 0x0F = ATmega328P
 ```
 
 Awaryjnie (gdy `usbipd` nie działa): `avrdude.exe` z Windows przez interop —
 `/mnt/c/...avrdude.exe -P COM14`; wtedy działa numeracja COM z Windows.
 
+## Sloeber (Windows) — tylko do oglądania kodu
+
+Build, wgrywanie i testy robimy z WSL (`./build.sh`). Sloeber 4.4.3
+(`D:\Sloeber443\sloeber-ide.exe`, Eclipse 4.30) zostaje jako **przeglądarka
+kodu i podglądarka zmian** — nie jest źródłem prawdy o tym, czy projekt się
+kompiluje.
+
+| Element | Wartość |
+|---|---|
+| Workspace | `C:\Users\witol\Documents\sloeber_ubuntu` (projekt ATU_500 już dodany) |
+| Lokalizacja projektu | `U:\home\witek\projekty\ATU_500` |
+| Mapowanie `U:` | `\\wsl.localhost\Ubuntu` (Plan 9, `net use` w Windows) |
+
+Zasady, żeby Sloeber nie psuł repo:
+
+- **Nie budować w Sloeberze**: `Project → Build Automatically` **wyłączone**.
+  Auto-build zapisuje swoje artefakty do `Release/` (stąd osobny katalog dla
+  `arduino-cli` — `build/`) i generuje `Release/makefile` ze ścieżkami
+  `D:\Sloeber443\...` oraz `C:\Users\witol\Documents\Arduino\libraries`.
+- Sloeber przy otwarciu/zapisie potrafi przepisać `.cproject` / `.sproject`
+  (dopisuje swoje ścieżki bibliotek). Jeśli po sesji w Sloeberze `git status`
+  pokaże te pliki zmienione, a nie było zamiaru ich zmieniać:
+  `git checkout -- .cproject .sproject`.
+- Edycja plików **tylko z Linuksa** (OpenCode/edytor w WSL). Edycja przez
+  `U:`/`\\wsl$\...` psuje uprawnienia, wydajność i końcówki linii
+  (`.gitattributes` trzyma `eol=crlf`, ale zapis z Windowsa omija gita).
+- Zrzuty z chipa i `Release/` **nie są commitowane** (`.gitignore`).
+
 ## Git
 
 - Repo w katalogu projektu. Historia: `git log --oneline -15`.
 - Commity po polsku, opisowo, z numerem wersji (np. `1.9 poprawiony factor freq`).
-- `Release/`, `core/`, `libraries/`, `.settings/`, `.local/` są w `.gitignore` —
-  nie commituj artefaktów budowania.
+- `build/`, `Release/`, `core/`, `libraries/`, `.settings/`, `.local/`, `dumps/`
+  są w `.gitignore` — nie commituj artefaktów budowania ani zrzutów z chipa.
 - **Końcówki linii:** `.gitattributes` ustawia `eol=crlf` dla całego tekstu,
   żeby pliki otwierały się poprawnie w Notatniku/Sloeberze na Windows;
   wyjątkiem są skrypty — `*.sh` **musi** mieć `eol=lf` (inaczej

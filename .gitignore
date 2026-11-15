@@ -1,4 +1,6 @@
-# Kompilacja i pliki wyjściowe (arduino-cli, dawniej Sloeber/Eclipse)
+# Kompilacja i pliki wyjściowe
+# (uwaga: gitignore nie zna komentarzy w linii — komentarz robi z wzorca śmieć)
+/build/
 /Release/
 /Debug/
 /Default/
