@@ -398,6 +398,13 @@ wbudowany `usb_id` w `60-serial.rules`, a nasz plik `99-*` idzie później).
 `MODE=0666` jest celowe: usługa OpenCode startuje z WSL przed `usermod`
 i nie ma grupy `dialout`; alternatywa to `MODE=0660` + praca po `su - $USER`.
 
+**Stan 2026-11-15: działa** — po `reload-rules` + `trigger --action=add
+--subsystem-match=tty` powstają `atu-isp -> ttyACM0` i `atu-ttl -> ttyACM1`
+(oba `crw-rw-rw-`), bez `chmod` i bez odpinalnia USB. `./build.sh --upload`
+samo wybiera `/dev/atu-isp` i zapisuje `28430 bytes of flash verified`,
+EEPROM nietknięty (banki + `last_bank` bez zmian). Sam `trigger` wystarcza —
+`usbipd detach/attach` potrzebny tylko po restarcie WSL.
+
 Sprawdzone 2026-11-15 (usbipd-win 5.3.0):
 
 - `usbipd.exe` leży w `C:\Program Files\usbipd-win\` i jest w **maszynowym**
@@ -445,8 +452,8 @@ zapisało `28430 bytes of flash verified`, EEPROM przeżył (EESAVE).
   `Permission denied`. Wgrywanie uruchamiaj w swojej powłoce po
   `su - $USER`, albo poproś użytkownika o `sudo chmod a+rw /dev/ttyACM0`.
 - Podgląd `Serial` (115200) idzie przez drugi interfejs,
-  `/dev/ttyACM1` (TTL Serial); ISP go nie zajmuje:
-  `stty -F /dev/ttyACM1 115200 raw -echo && cat /dev/ttyACM1`.
+  `/dev/atu-ttl` (`/dev/ttyACM1`, TTL Serial); ISP go nie zajmuje:
+  `stty -F /dev/atu-ttl 115200 raw -echo && cat /dev/atu-ttl`.
 
 Sprawdzenie łączności (nic nie zapisuje):
 
