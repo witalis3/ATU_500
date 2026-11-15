@@ -103,9 +103,12 @@ Stałe nazwy i uprawnienia daje reguła udev (instalacja raz, `sudo`):
 ```bash
 sudo cp tools/99-atu500-pololu.rules /etc/udev/rules.d/
 sudo udevadm control --reload-rules
-# potem odłącz i przypnij programator ponownie (usbipd detach + attach)
-ls -l /dev/atu-isp /dev/atu-ttl     # MODE=0666, bez potrzeby grupy dialout
+sudo udevadm trigger --action=add --subsystem-match=tty
+ls -l /dev/atu-isp /dev/atu-ttl     # MODE=0666 — bez grupy dialout i bez chmod
 ```
+
+`trigger` odświeża już podłączony programator; `usbipd detach/attach`
+potrzebny dopiero po restarcie WSL.
 
 **Bez `-D`** — przy ISP wymagany jest *chip erase* (flash programuje się tylko
 z 1→0). EEPROM chroni sprzętowo `EESAVE` (hfuse `0xD6`), więc zapisane

@@ -148,13 +148,17 @@ if [ "$UPLOAD" = "1" ]; then
 
 	echo
 	echo "Wgrywanie na $PORT (ISP, Pololu/STK500v2, bez -D) ..."
-	# Grupa dialout jest w /etc/group, ale stara sesja WSL moze jej nie miec.
+	# Regula udev (MODE=0666) zalatwia to na stale; grupa dialout tylko jako
+	# alternatywa, bo sesja agenta startuje przed usermod i jej nie ma.
 	if [ ! -w "$PORT" ]; then
-		echo "Brak uprawnien do $PORT (grupa dialout)." >&2
-		echo "  w /etc/group: $(getent group dialout)" >&2
-		echo "  w tej sesji:  $(id -nG)" >&2
-		echo "Nowe logowanie: su - $USER (albo restart WSL), potem ./build.sh --upload" >&2
-		echo "Tymczasowo:     sudo chmod a+rw $PORT  (wraca po odlaczeniu USB)" >&2
+		echo "Brak uprawnien do $PORT." >&2
+		echo "  grupa dialout w /etc/group: $(getent group dialout)" >&2
+		echo "  grupy w tej sesji:          $(id -nG)" >&2
+		echo "Najprosciej — regula udev (stale MODE=0666, bez chmod):" >&2
+		echo "  sudo cp tools/99-atu500-pololu.rules /etc/udev/rules.d/" >&2
+		echo "  sudo udevadm control --reload-rules" >&2
+		echo "  sudo udevadm trigger --action=add --subsystem-match=tty" >&2
+		echo "Albo nowe logowanie (su - $USER) / tymczasowo sudo chmod a+rw $PORT" >&2
 		exit 1
 	fi
 	# Bez -D: przy ISP wymagany jest chip erase (flash programuje sie tylko 1->0).

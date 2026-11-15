@@ -289,7 +289,7 @@ Podgląd zawartości EEPROM (w tym banków i `last_bank`):
 
 ```bash
 # zrzut z chipa (ISP) — nazywaj inaczej niż artefakt budowania!
-avrdude -c stk500v2 -p atmega328p -P /dev/ttyACM0 -b 115200 \
+avrdude -c stk500v2 -p atmega328p -P /dev/atu-isp -b 115200 \
   -U eeprom:r:dumps/eeprom_2026-11-15.eep:i
 python3 tools/eep_dump.py dumps/eeprom_2026-11-15.eep -o dumps/raport.txt
 ```
@@ -420,17 +420,17 @@ Sprawdzone 2026-11-15 (usbipd-win 5.3.0):
   nowy BUSID, ale `bind` zostaje przy starym porcie).
 - Po `attach` urządzenie znika z Windows — do `avrdude.exe`/Sloebera po stronie
   Windows trzeba je najpierw `usbipd detach`.
-- Uprawnienia: grupa **`dialout`** (`sudo usermod -aG dialout $USER`).
-  Sprawdzenie: `id -nG | grep dialout`. Jeśli jest w `/etc/group`, ale nie
-  w `id` (stara sesja logowania), nowe grupy dostaniesz tylko w nowym
-  logowaniu: `su - $USER` albo restart WSL (`wsl --shutdown`).
-  **`sg`/`newgrp` w Ubuntu 26.04 nie istnieją** (nie ma ich w PATH).
-  Tymczasowo: `sudo chmod a+rw /dev/ttyACM0` (wraca po odłączeniu USB).
+- Uprawnienia: **nic nie trzeba robić** — reguła udev ustawia `MODE=0666`,
+  więc `avrdude` działa także z sesji agenta (usługa OpenCode startuje z WSL
+  przed `usermod` i nie ma grupy `dialout`). Wcześniejsze obejścia
+  (`usermod -aG dialout`, `su - $USER`, `chmod a+rw`) są już zbędne;
+  `sg`/`newgrp` w Ubuntu 26.04 zresztą nie istnieją.
 - Numeracja `ttyACM*` zależy od kolejności przypinania, a w WSL `udev` daje
   **ten sam** `ID_MODEL` dla obu interfejsów, więc rozpoznajemy po numerze
   interfejsu USB: **Programming Port = para 0/1** (niższy numer),
   TTL Serial = para 2/3. Sprawdzone: `ttyACM0` → `bInterfaceNumber=01`,
-  `ttyACM1` → `03`. `build.sh` bierze najniższy numer, `-p` pozwala wymusić.
+  `ttyACM1` → `03`. `build.sh` bierze najpierw `/dev/atu-isp` (jeśli reguła
+  jest zainstalowana), a bez niej najniższy numer; `-p` pozwala wymusić.
 - `-b` nie ma znaczenia dla portu Programming (USB CDC), działa 57600 i 115200.
 
 **Stan 2026-11-15: działa** — `usbipd bind` (admin, `--force` przy ostrzeżeniu
@@ -447,10 +447,12 @@ zapisało `28430 bytes of flash verified`, EEPROM przeżył (EESAVE).
 
 - `attach` **nie przeżywa** restartu WSL/Windows — po `wsl --shutdown` trzeba
   `usbipd attach` ponownie (BUSID 6-4 dla tego samego gniazda USB).
-- Sesja agenta (usługa OpenCode) startuje przy starcie WSL i **nie dostaje**
-  grupy `dialout` do końca życia instancji — `avrdude` z niej kończy się
-  `Permission denied`. Wgrywanie uruchamiaj w swojej powłoce po
-  `su - $USER`, albo poproś użytkownika o `sudo chmod a+rw /dev/ttyACM0`.
+- Sesja agenta (usługa OpenCode) startuje przy starcie WSL i **nie ma** grupy
+  `dialout`, ale dzięki `MODE=0666` z reguły udev `avrdude` działa z niej bez
+  przeszkód (sprawdzone: wgranie i weryfikacja z agenta 2026-11-15).
+  Bez reguły udev objaw to `Permission denied` na `/dev/ttyACM0`; wtedy
+  wgrywaj w swojej powłoce (`su - $USER`) albo doraźnie
+  `sudo chmod a+rw /dev/ttyACM0` (wraca po odłączeniu USB).
 - Podgląd `Serial` (115200) idzie przez drugi interfejs,
   `/dev/atu-ttl` (`/dev/ttyACM1`, TTL Serial); ISP go nie zajmuje:
   `stty -F /dev/atu-ttl 115200 raw -echo && cat /dev/atu-ttl`.
