@@ -1,7 +1,8 @@
 # ATU_500
 
-Automatyczna skrzynka antenowa 500 W na Arduino Nano (ATmega328P, 16 MHz),
-inspirowana ATU-100 N7DDC oraz algorytmem strojenia K6JCA.
+Automatyczna skrzynka antenowa 500 W na **ATmega328P** (16 MHz, 5 V) — goła
+kość wlutowana w PCB sterownika (bez modułu Arduino Nano i bez konwertera USB,
+bez bootloadera). Inspirowana ATU-100 N7DDC oraz algorytmem strojenia K6JCA.
 
 ## Funkcje
 
@@ -21,17 +22,25 @@ inspirowana ATU-100 N7DDC oraz algorytmem strojenia K6JCA.
 | `atu_tune.cpp/.h` | Algorytm strojenia, niezależny od Arduino (`atu_hw_t`) |
 | `atu_eeprom.cpp/.h` | Banki i biny w EEPROM |
 | `AGENTS.md` | Kontekst projektu dla asystenta AI (OpenCode) |
-| `build.ps1` | Kompilacja / czyszczenie / wgrywanie z terminala |
-| `start-ai.ps1` | Ładowanie toolchainu AVR + start OpenCode |
+| `build.sh` | Kompilacja / czyszczenie / wgrywanie z terminala (Linux/WSL) |
+| `tools/eep_dump.py` | Analiza zrzutu EEPROM → raport banków, `last_bin`, `last_bank` |
+| `dumps/` | Zrzuty EEPROM/flasha z chipa i raporty |
 
 ## Budowanie
 
-Wymagania: Sloeber w `D:\Sloeber443`, PowerShell (Windows 11).
+Środowisko: **WSL2 Ubuntu + `arduino-cli`** (rdzeń `arduino:avr@1.8.6`, czyli
+`avr-gcc 7.3.0-atmel3.6.1` — ten sam, którym budował Sloeber).
 
-```powershell
-.\build.ps1              # build przyrostowy + HEX/EEP + rozmiar
-.\build.ps1 -Clean       # pełny rebuild
-.\build.ps1 -Upload       # build + wgranie na Arduino (CH340, Old Bootloader 57600)
+```bash
+# jednorazowa instalacja (bez sudo, wszystko w katalogu domowym)
+curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh | sh
+arduino-cli core install arduino:avr@1.8.6
+arduino-cli lib install "LiquidCrystal I2C" Bounce2 "Adafruit MCP23017 Arduino Library"
+
+# build
+./build.sh                 # przyrostowy + HEX/EEP + rozmiar
+./build.sh --clean         # pełny rebuild od zera
+./build.sh --upload        # build + wgranie ISP (auto-detekcja portu Pololu)
 ```
 
 Po buildzie skrypt wypisuje zajętość pamięci (szczegóły niżej).
@@ -39,8 +48,8 @@ Po buildzie skrypt wypisuje zajętość pamięci (szczegóły niżej).
 ## Pamięć — jak czytać `avr-size`
 
 ```
-Program:   28308 bytes (86.4% Full)
-Data:        629 bytes (30.7% Full)
+Program:   28430 bytes (86.8% Full)
+Data:        724 bytes (35.4% Full)
 ```
 
 Procenty liczone są **do całej pamięci mikrokontrolera**, a nie do obszaru
@@ -53,12 +62,12 @@ pozostałego po bootloaderze:
 
 **Ten projekt nie używa bootloadera** (wgrywanie ISP przez programator
 Pololu / STK500v2), więc do dyspozycji jest całe 32 kB: obecnie wolne
-**~4,4 kB** flasha. Gdyby ktoś wgrywał przez bootloader Arduino, od 32 768 B
+**~4,3 kB** flasha. Gdyby ktoś wgrywał przez bootloader Arduino, od 32 768 B
 trzeba odjąć jego rozmiar (optiboot 512 B, stary ATmegaBOOT 2 048 B) — wtedy
 `avr-size` podałby zbyt optymistyczny procent (86% zamiast ~92%).
 
-Krytyczny jest **SRAM**, nie flash: przy 629 B zajętych na stos zostaje
-~1 419 B. Przekroczenie 75% (1 536 B) = natychmiastowa optymalizacja
+Krytyczny jest **SRAM**, nie flash: przy 724 B zajętych na stos zostaje
+~1 324 B. Przekroczenie 75% (1 536 B) = natychmiastowa optymalizacja
 (szczegóły i sposoby oszczędzania w `AGENTS.md`).
 
 Ekran startowy pokazuje wersję (górna linia) i datę wersji (dolna linia) —
@@ -66,19 +75,41 @@ Ekran startowy pokazuje wersję (górna linia) i datę wersji (dolna linia) —
 
 ## Wgrywanie
 
-`build.ps1 -Upload` sam wykrywa port CH340. Ręcznie:
+**W kości nie ma bootloadera** — wgrywanie wyłącznie **ISP** przez programator
+Pololu USB AVR Programmer v2.1 (*Programming Port*, `-c stk500v2`).
 
-```powershell
-avrdude -C "D:/Sloeber443/arduinoPlugin/packages/arduino/tools/avrdude/6.3.0-arduino17/etc/avrdude.conf" `
-  -v -patmega328p -carduino -P COM14 -b 57600 -D -Uflash:w:Release/ATU_500.hex:i
+```bash
+./build.sh --upload                 # auto-detekcja /dev/ttyACM*
+./build.sh --upload -p /dev/ttyACM0
 ```
 
-`-D` jest istotne — bez niego avrdude kasuje EEPROM z zapisanymi strojeniami.
+W WSL programator trzeba najpierw przypiąć z Windows (`usbipd-win`):
 
-W tej płytce **nie ma bootloadera** — podstawowa droga to ISP przez
-programator (Pololu USB AVR Programmer v2.1, `-c stk500v2`, port
-*Programming Port*): Sloeber → **Program** albo `avrdude` z terminala.
-Przy ISP **nie wolno używać `-D`** (szczegóły w `AGENTS.md`).
+```powershell
+usbipd list
+usbipd bind --busid 2-1
+usbipd attach --wsl --busid 2-1     # Programming Port
+```
+
+Użytkownik musi być w grupie `dialout` (`sudo usermod -aG dialout $USER`).
+
+**Bez `-D`** — przy ISP wymagany jest *chip erase* (flash programuje się tylko
+z 1→0). EEPROM chroni sprzętowo `EESAVE` (hfuse `0xD6`), więc zapisane
+strojenia przeżywają wgranie. Ręcznie:
+
+```bash
+avrdude -C ~/.arduino15/packages/arduino/tools/avrdude/6.3.0-arduino17/etc/avrdude.conf \
+  -p atmega328p -c stk500v2 -P /dev/ttyACM0 -b 115200 \
+  -U flash:w:Release/ATU_500.hex:i
+```
+
+## Podgląd EEPROM
+
+```bash
+avrdude -c stk500v2 -p atmega328p -P /dev/ttyACM0 -b 115200 \
+  -U eeprom:r:dumps/eeprom_2026-11-15.eep:i
+python3 tools/eep_dump.py dumps/eeprom_2026-11-15.eep -o dumps/raport.txt
+```
 
 ## Historia wersji
 

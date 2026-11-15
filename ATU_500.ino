@@ -119,7 +119,19 @@
  *   	  (3 znaki) całe pole przesuwało się o kolumnę. Usunięta
  *   	  dodatkowa spacja po znaczniku bypassu: "W" stoi teraz zawsze
  *   	  w kolumnie 8, pole Ls/Cp/freq w kolumnach 10..15
+ *   2.0 WIP cd.7 (2026-11-15)
+ *   	- build przeniesiony z Sloebera (Windows) na arduino-cli w WSL Ubuntu:
+ *   	  ./build.sh, rdzeń arduino:avr@1.8.6 (ten sam avr-gcc 7.3.0)
+ *   	- #include <Arduino.h> przeniesione na początek szkicu — arduino-cli
+ *   	  nie dokleja nagłówka, więc uint16_t w CAP_PF/IND_NH nie był znany
+ *   	- rozmiary po zmianie toolchainu: Program 28430 B (−8 B),
+ *   	  Data 724 B (+95 B — nowsze wersje Bounce2/MCP23017, nie kod)
  */
+
+/* Arduino.h MUSI być przed stałymi poniżej: bez niego uint16_t nie jest
+ * znany. Sloeber doklejał #include <Arduino.h> na początek sloeber.ino.cpp,
+ * arduino-cli tego nie robi (2026-11-15, przejście na WSL/Linux). */
+#include <Arduino.h>
 
 #define DEBUG
 #define CZAS_STROJENIA
@@ -143,8 +155,8 @@ static const uint16_t IND_NH[7] PROGMEM = { 50, 100, 220, 450, 1000, 2200, 4400 
 /* Wersja firmware i data wersji — pokazywane na LCD przy starcie:
  * górna linia = FW_VERSION, dolna = FW_DATE. Utrzymywać zgodnie
  * z ostatnim wpisem w "Historii zmian" na górze tego pliku. */
-#define FW_VERSION  "2.0 WIP cd.6"
-#define FW_DATE     "2026-11-13"
+#define FW_VERSION  "2.0 WIP cd.7"
+#define FW_DATE     "2026-11-15"
 /* Pomiar częstotliwości — Timer1 liczy impulsy T1 (D5) za dzielnikiem /8,
  * bramę odmierza Timer2 (przerwanie przepełnienia). Kalibracja z testów:
  * poprawka 0.999841 (dopasowana na 7.024 MHz, zgodna ze wskazaniem radia). */
@@ -204,7 +216,6 @@ static const uint16_t IND_NH[7] PROGMEM = { 50, 100, 220, 450, 1000, 2200, 4400 
 #define MODE_BUTTON_PIN   A3   // przełączanie trybu wyświetlania LCD button4, prawy górny
 
 //#define SERIAL_RX_BUFFER_SIZE 16
-#include <Arduino.h>
 #include "ATU_500.h"
 
 #include <EEPROM.h>

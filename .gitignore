@@ -1,16 +1,18 @@
-# Kompilacja i pliki wyjściowe Sloeber/Eclipse
+# Kompilacja i pliki wyjściowe (arduino-cli, dawniej Sloeber/Eclipse)
 /Release/
 /Debug/
 /Default/
 /bin/
 
-# Tworzone przez Sloebera informacje o płytkach/rozszerzeniach
+# Katalogi robocze Sloebera (relikt — nie commitowane)
 /core/
 /libraries/
 
 # Pliki środowiska i indeksowania
 /.settings/
 /.cache/
+/.local/
+/dumps/
 *.automed
 *.o
 *.d
@@ -22,3 +24,4 @@
 .DS_Store
 Thumbs.db
 sloeber.ino.cpp
+spec.d

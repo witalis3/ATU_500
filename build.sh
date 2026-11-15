@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+# build.sh — kompilacja ATU_500 bez Sloebera (Linux / WSL Ubuntu)
+#
+# Uzycie:
+#   ./build.sh                 # kompilacja przyrostowa + hex/eep + rozmiar
+#   ./build.sh --clean         # pelny rebuild od zera (usuwa Release/)
+#   ./build.sh --upload        # kompilacja + wgranie ISP (Pololu, STK500v2)
+#   ./build.sh --upload -p /dev/ttyACM0
+#
+# Toolchain: arduino-cli + rdzen arduino:avr@1.8.6 (avr-gcc 7.3.0-atmel3.6.1,
+# ten sam, ktorego uzywal Sloeber — dzieki temu rozmiary sa porownywalne).
+#
+# Wgrywanie WYLACZNIE przez ISP: w kosci nie ma bootloadera (ATmega328P
+# wlutowana w PCB, bez modulu Nano i bez CH340), wiec -c arduino nie zadziala.
+# Nie uzywamy -D: przy ISP chip erase jest konieczny; EEPROM chroni EESAVE
+# (hfuse 0xD6), wiec zapisane strojenia ATU przezywaja wgranie.
+#
+# Programator Pololu w WSL: USB trzeba przypiac przez usbipd-win (Windows):
+#   usbipd list
+#   usbipd bind --busid X-Y
+#   usbipd attach --wsl --busid X-Y     # X-Y = Programming Port
+# Po przypieciu port to zwykle /dev/ttyACM0. Uzytkownik musi byc w grupie
+# dialout (sudo usermod -aG dialout $USER, potem re-login WSL).
+
+set -euo pipefail
+
+FQBN="arduino:avr:nano:cpu=atmega328"
+PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+BUILD_DIR="$PROJECT_DIR/Release"
+ELF="$BUILD_DIR/ATU_500.ino.elf"
+HEX="$BUILD_DIR/ATU_500.hex"
+EEP="$BUILD_DIR/ATU_500.eep"
+
+CLEAN=0
+UPLOAD=0
+PORT=""
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+		--clean|-c)  CLEAN=1 ;;
+		--upload|-u) UPLOAD=1 ;;
+		-p|--port)   shift; PORT="${1:-}" ;;
+		-h|--help)   sed -n '2,26p' "$0"; exit 0 ;;
+		*) echo "Nieznana opcja: $1 (uzyj --help)" >&2; exit 2 ;;
+	esac
+	shift
+done
+
+# arduino-cli: PATH albo instalacja uzytkownika
+if ! command -v arduino-cli >/dev/null 2>&1; then
+	export PATH="$HOME/.local/bin:$PATH"
+fi
+if ! command -v arduino-cli >/dev/null 2>&1; then
+	echo "Brak arduino-cli. Instalacja:" >&2
+	echo "  curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh | sh" >&2
+	exit 1
+fi
+
+# Katalogi narzedzi z rdzenia arduino:avr (avr-gcc, avrdude)
+DATA_DIR="$(arduino-cli config get directories.data 2>/dev/null || echo "$HOME/.arduino15")"
+AVR_GCC_BIN="$(find "$DATA_DIR/packages/arduino/tools/avr-gcc" -maxdepth 2 -name bin -type d 2>/dev/null | head -1)"
+AVRDUDE_DIR="$(find "$DATA_DIR/packages/arduino/tools/avrdude" -maxdepth 1 -mindepth 1 -type d 2>/dev/null | head -1)"
+
+if [ -z "$AVR_GCC_BIN" ]; then
+	echo "Brak avr-gcc. Instalacja rdzenia:" >&2
+	echo "  arduino-cli core install arduino:avr@1.8.6" >&2
+	exit 1
+fi
+
+if [ "$CLEAN" = "1" ]; then
+	echo "Czyszczenie $BUILD_DIR ..."
+	rm -rf "$BUILD_DIR"
+fi
+
+echo "Kompilacja ($FQBN) ..."
+arduino-cli compile --fqbn "$FQBN" --warnings none --build-path "$BUILD_DIR" "$PROJECT_DIR"
+
+# arduino-cli tworzy .elf i .hex; EEP (pusty obraz) robimy sami, tak jak Arduino.
+echo "Generowanie HEX/EEP ..."
+"$AVR_GCC_BIN/avr-objcopy" -O ihex -R .eeprom "$ELF" "$HEX"
+"$AVR_GCC_BIN/avr-objcopy" -O ihex -j .eeprom --set-section-flags=.eeprom=alloc,load \
+	--change-section-lma .eeprom=0 --no-change-warnings "$ELF" "$EEP" 2>/dev/null || true
+
+echo
+"$AVR_GCC_BIN/avr-size" -C --mcu=atmega328p "$ELF"
+
+if [ "$UPLOAD" = "1" ]; then
+	if [ -z "$AVRDUDE_DIR" ]; then
+		echo "Brak avrdude z rdzenia arduino:avr (arduino-cli core install arduino:avr@1.8.6)" >&2
+		exit 1
+	fi
+
+	if [ -z "$PORT" ]; then
+		# Programator Pololu wystawia dwa interfejsy CDC: Programming Port
+		# (ISP) i TTL Serial Port (UART plytki). Bierzemy Programming.
+		for dev in /dev/ttyACM*; do
+			[ -e "$dev" ] || continue
+			info="$(udevadm info -q property -n "$dev" 2>/dev/null || true)"
+			if echo "$info" | grep -qi 'programming'; then
+				PORT="$dev"
+				break
+			fi
+			[ -z "${PORT_FALLBACK:-}" ] && PORT_FALLBACK="$dev"
+		done
+		[ -z "$PORT" ] && PORT="${PORT_FALLBACK:-}"
+	fi
+
+	if [ -z "$PORT" ]; then
+		echo "Nie znaleziono programatora (/dev/ttyACM*)." >&2
+		echo "W WSL przypnij port z Windows:" >&2
+		echo "  usbipd list; usbipd attach --wsl --busid X-Y   # Programming Port" >&2
+		echo "albo podaj port recznie: ./build.sh --upload -p /dev/ttyACM0" >&2
+		exit 1
+	fi
+
+	echo
+	echo "Wgrywanie na $PORT (ISP, Pololu/STK500v2, bez -D) ..."
+	# Bez -D: przy ISP wymagany jest chip erase (flash programuje sie tylko 1->0).
+	# EEPROM chroni EESAVE w hfuse, wiec zapisane strojenia ATU zostaja.
+	"$AVRDUDE_DIR/bin/avrdude" -C "$AVRDUDE_DIR/etc/avrdude.conf" -v \
+		-p atmega328p -c stk500v2 -P "$PORT" -b 115200 \
+		-U "flash:w:$HEX:i"
+	echo "Wgrano pomyslnie."
+fi

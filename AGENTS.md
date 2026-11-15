@@ -7,16 +7,19 @@ Kontekst projektu dla asystenta AI (OpenCode). Czytaj ten plik przed każdą zmi
 Automatyczna skrzynka antenowa (ATU) 500 W na **ATmega328P** — goła kość
 **wlutowana bezpośrednio w PCB sterownika** (nie ma modułu Arduino Nano ani
 konwertera USB). Inspirowana ATU-100 N7DDC oraz algorytmem strojenia K6JCA.
-Kod w C++ pod AVR, budowany przez **Sloeber** (Eclipse CDT).
+Kod w C++ pod AVR, budowany **`arduino-cli` + `avr-gcc`** na Linuksie (WSL
+Ubuntu), rdzeń `arduino:avr@1.8.6` — ten sam kompilator (7.3.0-atmel3.6.1),
+którego używał Sloeber, więc rozmiary `avr-size` są porównywalne z historią.
 
 - **Procesor:** ATmega328P, 16 MHz, 5 V — na PCB, bez modułu Nano
 - **Bootloader:** **brak** — programowanie **wyłącznie ISP**; nie ma portu
   serial/CH340 do wgrywania przez bootloader
-- **Programator:** Pololu USB AVR Programmer v2.1 — **Programming Port**,
-  obecnie `COM14` (numeracja może się zmienić, sprawdzaj)
-- **Sloeber:** `D:\Sloeber443`, Arduino AVR core `1.8.6` (płytka wybrana
-  w projekcie = Arduino Nano tylko dla F_CPU 16 MHz i wariantu pinów;
-  **„Upload Sketch" nie jest używane** — patrz sekcja o wgrywaniu)
+- **Programator:** Pololu USB AVR Programmer v2.1 — **Programming Port**;
+  w WSL jako `/dev/ttyACM*` po `usbipd attach` (patrz sekcja o wgrywaniu)
+- **Środowisko:** WSL2 Ubuntu 26.04, projekt na ext4 (`~/projekty/ATU_500`),
+  `arduino-cli` 1.6.0 w `~/.local/bin`, rdzeń w `~/.arduino15`,
+  biblioteki w `~/Arduino/libraries`. Sloeber/Eclipse **nie jest już używany**
+  (pliki `.cproject`/`.project`/`.sproject` zostały jako relikt — nie ruszać)
 
 **Stan:** 2.0 WIP — przebudowa trybu AUTO: **bank = slot anteny** (0..2),
 zapamiętywanie banku per pasmo w EEPROM, automatyczne szukanie innej anteny
@@ -30,17 +33,22 @@ przy SWR ≥ 3.0 (patrz `git log` i nagłówek `ATU_500.ino`, wpis `2.0 WIP cd.`
 | `ATU_500.h` | Piny, stałe czasowe, deklaracje funkcji publicznych z `.ino` |
 | `atu_tune.cpp/.h` | Algorytm strojenia K6JCA, niezależny od Arduino (komunikacja przez strukturę `atu_hw_t`) |
 | `atu_eeprom.cpp/.h` | Zapis/odczyt ustawień i banków w EEPROM |
-| `Release/` | Katalog budowania Sloebera (makefile, obiekty, `.elf`, `.hex`) — **nie commitowany** |
-| `build.ps1` | Build / `-Clean` / `-Upload` (ISP przez Pololu) z terminala — odtwarza HEX/EEP, podaje `avr-size` |
+| `Release/` | Katalog budowania `arduino-cli` (obiekty, `.elf`, `.hex`, `.eep`) — **nie commitowany** |
+| `build.sh` | Build / `--clean` / `--upload` (ISP przez Pololu) z terminala — odtwarza HEX/EEP, podaje `avr-size` |
 | `tools/eep_dump.py` | Analiza zrzutu EEPROM (binarny lub Intel HEX) → raport: banki = sloty anten, `last_bin`, `last_bank`, `bootcount`, walidacja |
-| `docs/notatki-deepseek.txt` | Archiwum notatek z sesji DeepSeek (zastąpione przez ten plik) |
+| `dumps/` | Zrzuty EEPROM/flasha z chipa (`eeprom_YYYY-MM-DD.*`, raporty `eep_dump.py`) — **poza `Release/`**, bo build je kasuje; katalog nie jest commitowany |
 
 Biblioteki: `LiquidCrystal_I2C` (LCD 16x2, I2C 0x27), `Adafruit_MCP23X08` (ekspandery MCP, magistrala I2C),
-`Bounce2` (debounce przycisków). `FreqCounter` — **nieużywana**: pomiar
+`Bounce2` (debounce przycisków). Instalacja (raz, wersje sprawdzone 2026-11-15):
+
+```bash
+arduino-cli lib install "LiquidCrystal I2C" Bounce2 "Adafruit MCP23017 Arduino Library"
+# LiquidCrystal I2C 1.1.2, Bounce2 2.71.0, Adafruit MCP23017 2.3.2, Adafruit BusIO 1.17.4
+```
+
+Zależności core: `Wire`, `SPI`, `EEPROM`. `FreqCounter` — **nieużywana**: pomiar
 częstotliwości jest zrobiony w `ATU_500.ino` (Timer1 = licznik T1, Timer2 OVF =
-brama 10,24 ms). Biblioteka została w projekcie Sloebera; można ją usunąć
-(*Arduino → Remove library from selected project*) — jej `TIMER2_COMPA` nie
-jest włączane, więc nie koliduje.
+brama 10,24 ms). Nie dodawać jej ponownie (kolizja `TIMER2_COMPA`).
 
 ## Zasady pisania kodu (ATmega328P — tylko 2048 B SRAM)
 
@@ -48,57 +56,70 @@ jest włączane, więc nie koliduje.
    - Nigdy nie używaj klasy `String`. Używaj `char[]` + `snprintf()`.
    - Stałe napisy w `Serial.print()`/LCD opakowuj w `F("...")`.
    - Duże tablice stałych → `PROGMEM` (+ `pgm_read_*`).
-2. **Sloeber / C++:**
+2. **AVR-GCC / C++:**
    - Każdy `.cpp` zaczyna się od `#include "Arduino.h"`.
+   - W szkicu `.ino` **`#include <Arduino.h>` musi być na początku**, przed
+     stałymi używającymi `uint16_t` itp. — `arduino-cli` nie dokleja nagłówka
+     na początek pliku (Sloeber doklejał do `sloeber.ino.cpp`, więc błąd był
+     niewidoczny do 2026-11-15).
    - Prototypy funkcji przed użyciem albo w pliku `.h`.
    - Funkcje `static` w `.ino` bywają problematyczne przy łączeniu — patrz komentarz w `ATU_500.h` (`update_leds`).
-3. **Nie modyfikuj ręcznie** `.cproject` / `.project` / `.sproject`, chyba że dodajesz nowe pliki źródłowe.
-   Nowe biblioteki dodawaj w Sloeberze: *Arduino → Add a library to the selected project*.
+3. **Konfiguracja budowania:** build bierze **wszystkie** `.ino`/`.cpp`/`.h`
+   z katalogu szkicu, więc nowy plik źródłowy wystarczy dodać do katalogu.
+   Nie modyfikuj `.cproject` / `.project` / `.sproject` — to relikt Sloebera.
+   Nowe biblioteki: `arduino-cli lib install "<nazwa>"` (i dopisz wersję wyżej).
 4. **Historia wersji:** po zmianach funkcjonalnych dopisz wpis w nagłówku `ATU_500.ino`
    (sekcja „Historia zmian”, format `1.9 (RRRR-MM-DD)` + lista zmian).
 
-## Budowanie (terminal, bez GUI Sloebera)
+## Budowanie (terminal, WSL/Linux)
 
 Używaj gotowego skryptu:
 
-```powershell
-.\build.ps1              # build przyrostowy + HEX/EEP + rozmiar
-.\build.ps1 -Clean       # pełny rebuild od zera
-.\build.ps1 -Upload      # build + wgranie ISP (auto-detekcja Programming Port Pololu)
-.\build.ps1 -Upload -Port COM5
+```bash
+./build.sh                 # build przyrostowy + HEX/EEP + rozmiar
+./build.sh --clean         # pełny rebuild od zera (rm -rf Release)
+./build.sh --upload        # build + wgranie ISP (auto-detekcja Programming Port Pololu)
+./build.sh --upload -p /dev/ttyACM0
 ```
 
-**Krytyczne dla tego projektu (sprawdzone empirycznie):**
+Instalacja toolchainu (jednorazowo, bez `sudo` — wszystko w katalogu domowym):
 
-1. **Nigdy nie dodawaj `D:\Sloeber443\arduinoPlugin\tools\make` do PATH.**
-   Sloeber trzyma tam własny `sh.exe`; jeśli `make` go znajdzie, potraktuje backslashe
-   w ścieżkach (`.\core\core\main.cpp.o`) jako znaki ucieczki i build padnie z błędami typu
-   `.corecoremain.cpp.o: No such file or directory`. `make.exe` wywołuj **pełną ścieżką**,
-   a PATH ogranicz do `avr-gcc\bin` + `avrdude\bin` + systemu.
-2. **Nie używaj `make ... -B`** (wymuszony rebuild). Wygenerowany makefile wchodzi wtedy
-   w reguły wbudowane i próbuje kompilować `new.cpp` hostowym `g++`. Do pełnego rebuildu
-   służy `build.ps1 -Clean`, które usuwa obiekty i `arduino.ar`.
-3. **`make clean` nie działa** — reguła używa `rm -f`, którego nie ma w cmd.exe.
-4. W projekcie **brakuje `makefile.defs`/`makefile.init`** (Sloeber generuje je w GUI),
-   dlatego samo `make` tworzy tylko `.elf`, bez `.hex`. Reguły objcopy (HEX/EEP)
-   odtwarza `build.ps1`.
+```bash
+curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh | sh   # ~/.local/bin
+arduino-cli core install arduino:avr@1.8.6
+arduino-cli lib install "LiquidCrystal I2C" Bounce2 "Adafruit MCP23017 Arduino Library"
+```
+
+**Dlaczego `arduino:avr@1.8.6`, a nie `gcc-avr` z apt:** rdzeń 1.8.6 ciągnie
+`avr-gcc 7.3.0-atmel3.6.1` — dokładnie ten sam, którym budował Sloeber. Dzięki
+temu rozmiary z historii projektu (28438 B / 629 B) są porównywalne. `gcc-avr`
+z Ubuntu to 14.2.0 — inny kompilator, inne rozmiary, traci się odniesienie.
 
 Ręcznie (gdy trzeba):
 
-```powershell
-$env:PATH = "D:\Sloeber443\arduinoPlugin\packages\arduino\tools\avr-gcc\7.3.0-atmel3.6.1-arduino7\bin;" +
-            "D:\Sloeber443\arduinoPlugin\packages\arduino\tools\avrdude\6.3.0-arduino17\bin;" +
-            "C:\Windows\System32;C:\Windows"
-& "D:\Sloeber443\arduinoPlugin\tools\make\make.exe" -C Release all
-avr-size -C --mcu=atmega328p Release/ATU_500.elf
+```bash
+arduino-cli compile --fqbn arduino:avr:nano:cpu=atmega328 --warnings none \
+    --build-path Release .
+avr-objcopy -O ihex -R .eeprom Release/ATU_500.ino.elf Release/ATU_500.hex
 ```
 
-### Aktualny stan pamięci (build z 2026-11-13)
+`--warnings none` = odpowiednik `-w`, którego używał Sloeber (kod ma dużo
+rzutowań `(float)`, ostrzeżenia tylko szumią). `--build-path Release` trzyma
+artefakty poza `.gitignore`-owanym katalogiem domowym.
+
+### Aktualny stan pamięci (build z 2026-11-15, `arduino-cli` 1.6.0)
 
 ```
-Program:   28438 B (86.8% Full)   <-- 28026 B przed własnym licznikiem freq (2.0 WIP cd.4)
-Data:        629 B (30.7% Full)   <-- było 1649 B (80.5%) przed optymalizacją
+Program:   28430 B (86.8% Full)   <-- 28438 B w Sloeberze (różnica 8 B = inny wrapper .ino)
+Data:        724 B (35.4% Full)   <-- 629 B w Sloeberze! +95 B = nowsze wersje bibliotek
 ```
+
+**Uwaga: `Data` wzrosło o 95 B względem Sloebera.** Program jest praktycznie
+identyczny (−8 B), więc to nie kod, a **biblioteki**: w Sloeberze pochodziły
+z `C:\Users\witol\Documents\Arduino\libraries` (nieznane wersje), teraz są
+z indexu Arduino — `Bounce2 2.71` (3 obiekty `Bounce` po 24 B) i Adafruit
+MCP23017 2.3.2 są więksi od poprzedników. To nie regres kodu: nie ruszaj
+`BAND_BINS`/`CAP_PF`/`IND_NH` „w ramach rekompensaty".
 
 **Procenty `avr-size` liczone są do CAŁEJ pamięci kostki** i w tym projekcie
 są **rzeczywistym** zużyciem, bo **nie ma bootloadera** (całe flash jest
@@ -123,11 +144,11 @@ Nie dodawać spacji przed polem — 17. znak nie mieści się na ekranie i ginie
 ostatnia litera jednostki („pF" → „p", „uH" → „u"), a przy mocy ≥ 100 W
 (3 cyfry) całe pole przesuwa się o kolumnę.
 
-**Wiarygodny jest tylko `.\build.ps1 -Clean`.** Buildy przyrostowe z LTO
-potrafią podać zawyżony rozmiar `Data` (np. 637 B zamiast 629 B) — różnica
-to pozostałości po poprzedniej wersji w `Release\`.
+**Wiarygodny jest tylko `./build.sh --clean`.** Buildy przyrostowe z LTO
+potrafią podać zawyżony rozmiar `Data` (w Sloeberze np. 637 B zamiast 629 B) —
+różnica to pozostałości po poprzedniej wersji w `Release/`.
 
-Zapas na stos: ~1419 B (2048 − 629). Wcześniejsze restarty (przy 80.5%) były
+Zapas na stos: ~1324 B (2048 − 724). Wcześniejsze restarty (przy 80.5%) były
 najprawdopodobniej przepełnieniem stosu — po optymalizacji ten powód powinien
 zniknąć. Wzrost flash o ~1,3 kB w 2.0 WIP cd. to głównie napisy `DEBUG`
 (auto-check / auto-search). Histereza binów + hold TX to +410 B, własny
@@ -139,8 +160,9 @@ licznik częstotliwości +320 B.
   `LiquidCrystal_I2C` dziedziczy po `Print`, więc **`lcd.print(F("..."))` działa**.
 - Bufory I2C (`Wire`/TWI) dalej mają 32 B × 5 = 160 B. Zmniejszenie wymaga
   `-DBUFFER_LENGTH=16 -DTWI_BUFFER_LENGTH=16` w **globalnych** flagach kompilatora
-  (`.cproject`), bo `Wire.cpp`/`twi.c` to osobne jednostki kompilacji — `#define`
-  w szkicu ich nie obejmuje. Nie zrobiono: zysk 80 B nie był wart ryzyka.
+  (`arduino-cli compile --build-property "compiler.cpp.extra_flags=..."`), bo
+  `Wire.cpp`/`twi.c` to osobne jednostki kompilacji — `#define` w szkicu ich nie
+  obejmuje. Nie zrobiono: zysk 80 B nie był wart ryzyka.
 
 Progi alarmowe: `Data` > 75% (1536 B) traktuj jako powód do natychmiastowej optymalizacji.
 
@@ -259,41 +281,43 @@ mediana + histereza).
 
 Podgląd zawartości EEPROM (w tym banków i `last_bank`):
 
-```powershell
+```bash
 # zrzut z chipa (ISP) — nazywaj inaczej niż artefakt budowania!
-avrdude -c stk500v2 -p atmega328p -P COM14 -b 115200 -U eeprom:r:eeprom_2026-11-12.eep:i
-python tools\eep_dump.py eeprom_2026-11-12.eep -o raport.txt
+avrdude -c stk500v2 -p atmega328p -P /dev/ttyACM0 -b 115200 \
+  -U eeprom:r:dumps/eeprom_2026-11-15.eep:i
+python3 tools/eep_dump.py dumps/eeprom_2026-11-15.eep -o dumps/raport.txt
 ```
 
-**`build.ps1` nadpisuje `Release\ATU_500.eep`** (objcopy z `.elf`, pusty
-obraz) — nie trzymaj tam zrzutów z chipa. Zrzuty trzymaj w katalogu projektu
-pod datą (`eeprom_YYYY-MM-DD.eep`).
+(`avrdude` z rdzenia: `~/.arduino15/packages/arduino/tools/avrdude/6.3.0-arduino17/bin/avrdude`
++ `-C .../etc/avrdude.conf`; albo systemowy z `sudo apt install avrdude`.)
+
+**Build nadpisuje `Release/ATU_500.eep`** (objcopy z `.elf`, pusty obraz) —
+nie trzymaj tam zrzutów z chipa. Zrzuty trzymaj w `dumps/` pod datą
+(`eeprom_YYYY-MM-DD.eep`) i nie polegaj na `Release/`, bo `--clean` go kasuje.
 
 Skrypt sam wykrywa format (binarny / Intel HEX) i waliduje `last_bin`
 (dozwolony też bin Band Data `101+pasmo`) oraz to, czy `last_bank`
 wskazuje istniejący wpis. Wpisy ze starym bitem 7 w Ls są wypisane
-w sekcji `UWAGA`.
+w sekcji `UWAGA`. Działa na `python3` z Ubuntu (sprawdzone: 3.14).
 
 ## Wgrywanie (tylko ISP — programator Pololu, STK500v2)
 
-**W kości nie ma bootloadera**, więc nie ma wgrywania po serialu: ani
-`-c arduino`, ani „Upload Sketch" w Sloeberze nie zadziała. Jedyna droga to
-**ISP przez programator Pololu**.
+**W kości nie ma bootloadera**, więc nie ma wgrywania po serialu: `-c arduino`
+(bootloader) nie zadziała. Jedyna droga to **ISP przez programator Pololu**.
 
 Najprościej:
 
-```powershell
-.\build.ps1 -Upload              # auto-detekcja portu Programming Pololu
-.\build.ps1 -Upload -Port COM5   # ręcznie, gdy auto-detekcja zawiedzie
+```bash
+./build.sh --upload                 # build + wgranie, auto-detekcja /dev/ttyACM*
+./build.sh --upload -p /dev/ttyACM0 # ręcznie, gdy auto-detekcja zawiedzie
 ```
 
 Ręcznie (to samo, co robi skrypt):
 
-```powershell
-Get-CimInstance Win32_SerialPort | Select-Object DeviceID, Description   # wykryj port
-
-avrdude -C "D:/Sloeber443/arduinoPlugin/packages/arduino/tools/avrdude/6.3.0-arduino17/etc/avrdude.conf" `
-  -p atmega328p -c stk500v2 -P COM14 -b 115200 `
+```bash
+ls /dev/ttyACM*                     # wykryj port (programator Pololu = CDC ACM)
+avrdude -C ~/.arduino15/packages/arduino/tools/avrdude/6.3.0-arduino17/etc/avrdude.conf \
+  -p atmega328p -c stk500v2 -P /dev/ttyACM0 -b 115200 \
   -U flash:w:Release/ATU_500.hex:i
 ```
 
@@ -306,7 +330,7 @@ Warning: flash verification mismatch
   device 0x02 != input 0x03 at addr 0x0003
 ```
 
-(w kości siedział stary wsad). Bez `-D`: `28438 bytes of flash verified`.
+(w kości siedział stary wsad). Bez `-D`: `28430 bytes of flash verified`.
 
 **EEPROM chroni sprzętowo `EESAVE`, nie `-D`:**
 
@@ -315,67 +339,59 @@ Warning: flash verification mismatch
 - `lfuse = 0xFF`, `lock = 0xFF`.
 
 Zapasowo: przed każdym ryzykownym wgraniem można zrobić kopię
-`-U eeprom:r:Release\eeprom_backup.eep:i` i przywrócić `-U eeprom:w:...:i`
+`-U eeprom:r:dumps/eeprom_backup.eep:i` i przywrócić `-U eeprom:w:...:i`
 (format Intel HEX — `:i`, nie `:r`; plik `.bin` nie zadziała z `:i`).
 
-### Porty programatora Pololu v2.1
+### Porty programatora Pololu v2.1 (WSL)
 
-Pololu v2.1 wystawia **dwa** porty COM:
-
-| Port | Opis | Do czego |
-|---|---|---|
-| `COM14` | Pololu ... **Programming Port** | ISP przez programator (STK500v2) |
-| `COM15` | Pololu ... TTL Serial Port | zwykły UART do TX/RX płytki |
-
-Numeracja portów zmienia się — sprawdzaj przez
-`Get-CimInstance Win32_SerialPort`.
-
-### Wgrywanie ze Sloebera
-
-**Tylko menu „Sloeber → Program"** (ewentualnie strzałka w górę na pasku
-„Sloeber Extra tools") → `-c{protocol} {program.extra_params}`.
-
-**„Upload Sketch"** (żółta strzałka na głównym pasku) → `-c{upload.protocol}`,
-czyli dla wybranej płytki `-c arduino` (bootloader po serialu) — w tej kości
-nie ma bootloadera, więc skończy się to `avrdude: programmer is not responding`.
-
-Konfiguracja (jednorazowa):
-
-1. Plik `D:\Sloeber443\arduinoPlugin\packages\arduino\hardware\avr\1.8.6\externalprogrammers.txt`
-   (czytany obok `programmers.txt`) definiuje programator `pololu_stk500v2`:
-   `protocol=stk500v2`, `program.extra_params=-P{serial.port} -b115200`.
-   **Bez `-D`** — patrz sekcja „Wgrywanie" wyżej. Po zmianie tego pliku zrestartuj Sloebera.
-2. Projekt → Properties → Arduino → **Upload protocol** = `Pololu USB AVR Programmer (STK500v2)`,
-   **Port** = `COM14` (Programming Port).
-3. Wgrywanie: menu **Sloeber → Program**.
-
-**Uwaga: Sloeber czyta `*.sloeber.txt`, nie `*.txt`.**
-
-Sloeber kopiuje `programmers.txt`, `externalprogrammers.txt`, `boards.txt`, `platform.txt`
-do `programmers.sloeber.txt`, `externalprogrammers.sloeber.txt`, `boards.sloeber.txt`,
-`platform.sloeber.txt` (klasa `WorkAround.MakeProgrammersSloeberTXT`) i **te kopie**
-są źródłem ustawień. W kopii `{serial.port}` zamieniane jest na `${serial.port}`.
-Efekt: edycja samego `*.txt` bywa ignorowana (stara definicja z `-D` żyła dalej
-i trafiała do komendy mimo poprawionego pliku źródłowego).
-Poprawiaj **oba** pliki — źródłowy i `.sloeber.txt`.
-
-**Dlaczego bez `-D` przy ISP** — patrz wyżej (w sekcji „Wgrywanie").
-
-Sprawdzone z terminala (avrdude 8.1, podmieniony w Sloeberze; stary config
-zachowany jako `etc/avrdude_org.conf`):
+Pololu v2.1 wystawia **dwa** interfejsy USB CDC. W Windows mają osobne porty
+COM (`Programming Port` = COM14, `TTL Serial Port` = COM15), w WSL **żadnego**
+nie widać, dopóki nie przypniesz go przez `usbipd-win`:
 
 ```powershell
-avrdude -C ".../etc/avrdude.conf" -c stk500v2 -p atmega328p -P COM14 -b 115200 `
-  -U signature:r:-:h        # 0x1E 0x95 0x0F = ATmega328P (test, nic nie zapisuje)
+usbipd list                                   # z Windows (PowerShell)
+usbipd bind --busid 2-1                       # raz na dany port fizyczny
+usbipd attach --wsl --busid 2-1               # Programming Port = ISP
 ```
 
-`-b` nie ma znaczenia dla portu Programming (USB CDC), działa 57600 i 115200.
+| Interfejs | W WSL | Do czego |
+|---|---|---|
+| Pololu ... **Programming Port** | `/dev/ttyACM0` | ISP przez programator (STK500v2) |
+| Pololu ... TTL Serial Port | `/dev/ttyACM1` | zwykły UART do TX/RX płytki (`Serial`, monitor) |
+
+- Po `attach` urządzenie znika z Windows — do `avrdude.exe`/Sloebera po stronie
+  Windows trzeba je najpierw `usbipd detach`.
+- Uprawnienia: użytkownik musi być w grupie **`dialout`**
+  (`sudo usermod -aG dialout $USER`, potem restart sesji WSL). Objaw braku:
+  `Permission denied` na `/dev/ttyACM0`.
+- Numeracja `ttyACM*` zależy od kolejności przypinania — dlatego `build.sh`
+  szuka interfejsu po nazwie (`udevadm`, „Programming"), a `-p` pozwala wymusić.
+- `-b` nie ma znaczenia dla portu Programming (USB CDC), działa 57600 i 115200.
+
+Sprawdzenie łączności (nic nie zapisuje):
+
+```bash
+avrdude -C ~/.arduino15/packages/arduino/tools/avrdude/6.3.0-arduino17/etc/avrdude.conf \
+  -c stk500v2 -p atmega328p -P /dev/ttyACM0 -b 115200 -U signature:r:-:h
+# 0x1E 0x95 0x0F = ATmega328P
+```
+
+Awaryjnie (gdy `usbipd` nie działa): `avrdude.exe` z Windows przez interop —
+`/mnt/c/...avrdude.exe -P COM14`; wtedy działa numeracja COM z Windows.
 
 ## Git
 
 - Repo w katalogu projektu. Historia: `git log --oneline -15`.
 - Commity po polsku, opisowo, z numerem wersji (np. `1.9 poprawiony factor freq`).
-- `Release/`, `core/`, `libraries/`, `.settings/` są w `.gitignore` — nie commituj artefaktów budowania.
+- `Release/`, `core/`, `libraries/`, `.settings/`, `.local/` są w `.gitignore` —
+  nie commituj artefaktów budowania.
+- **Końcówki linii:** `.gitattributes` ustawia `eol=crlf` dla całego tekstu,
+  żeby pliki otwierały się poprawnie w Notatniku/Sloeberze na Windows;
+  wyjątkiem są skrypty — `*.sh` **musi** mieć `eol=lf` (inaczej
+  `bad interpreter: /bin/bash^M`). Nie dodawaj `*.sh` bez tego wyjątku.
+- **Edytuj pliki tylko z Linuksa** (edytor/OpenCode w WSL). Edycja przez
+  `\\wsl$\...` z Windows psuje uprawnienia i wydajność; przeniesienie projektu
+  na `/mnt/c` dodatkowo rozjeżdża końcówki linii.
 
 ## Zasady współpracy z asystentem
 
@@ -383,28 +399,40 @@ avrdude -C ".../etc/avrdude.conf" -c stk500v2 -p atmega328p -P COM14 -b 115200 `
 - Przed refaktorem większego fragmentu najpierw pokaż plan.
 - Zmieniaj kod minimalnie i w stylu otoczenia: komentarze po polsku;
   `ATU_500.ino` używa **tabów**, pliki `.cpp`/`.h` — 4 spacji. Nie mieszaj stylu w obrębie funkcji.
-- Zawsze po zmianach: `.\build.ps1` i podaj wynik `avr-size`.
+- Zawsze po zmianach: `./build.sh` i podaj wynik `avr-size`.
 - Nie zgaduj zachowania sprzętu — jeśli logika zależy od kalibracji (CAP_PF, IND_NH, FREQ_CAL_FACTOR), zapytaj użytkownika.
 
 ## OpenCode / model AI — wznowienie pracy i kopia sesji
 
-Projekt jest rozwijany w **OpenCode Desktop** (nie ma CLI `opencode` w PATH).
+Projekt jest rozwijany w **OpenCode TUI** (terminal, w WSL Ubuntu razem
+z projektem). Binarka: `~/.opencode/bin/opencode` (v2.3.0, jest w `PATH`).
 Konto OpenCode **nie jest potrzebne** — używany jest darmowy model
-`opencode/deepseek-v4.1-flash-free` (free tier działa w kliencie bez logowania).
+`opencode/deepseek-v4.1-flash-free` (free tier działa bez logowania).
 
-### Gdzie leży historia (stan z 2026-11-11)
+### Gdzie leży historia (stan z 2026-11-15)
 
 | Co | Gdzie |
 |---|---|
-| Sesje i wiadomości | `%USERPROFILE%\.local\share\opencode\opencode.db` (SQLite) |
-| Logi | `%USERPROFILE%\.local\share\opencode\log\` |
-| Obrazy/preview | `%USERPROFILE%\AppData\Roaming\ai.opencode.desktop\` |
-| Konfiguracja CLI (theme, keybindy) | `%USERPROFILE%\.config\opencode\cli.json` |
+| Sesje i wiadomości | `~/.local/share/opencode/opencode.db` (SQLite) |
+| Logi | `~/.local/share/opencode/log/` (np. `opencode.log`) |
+| Snapshoty/tool-output | `~/.local/share/opencode/{snapshot,tool-output,shell}/` |
+| Konfiguracja sesji/modeli/MCP | `~/.config/opencode/opencode.json(c)` |
+| Ustawienia TUI (theme, keybindy) | `~/.config/opencode/cli.json` |
+| Stan usługi (hasło lokalnego API) | `~/.config/opencode/service.json` |
 
-Wszystko jest **lokalne** — brak konta = brak synchronizacji z chmurą.
-Sesja jest przypisana do katalogu projektu (tabela `project_directory`), a model
-jest tylko **jednym polem** w rekordzie sesji (`session_v2.model`), więc zmiana
-modelu nie kasuje historii.
+Ścieżki zawsze można potwierdzić: `opencode debug paths` (`data`, `config`,
+`cache`, `state`, `db`, `log`). Wszystko jest **lokalne** — brak konta = brak
+synchronizacji z chmurą. Sesja jest przypisana do katalogu projektu (tabela
+`project_directory`), a model jest tylko **jednym polem** w rekordzie sesji
+(`session_v2.model`), więc zmiana modelu nie kasuje historii.
+
+**Historia z OpenCode Desktop (Windows) nie przeniosła się sama** — stara baza
+(4 sesje z 10–13.11) leży w `~/backup/opencode-2026-11-13/opencode.db`.
+Przeniesienie: zamknij TUI (`opencode service stop`), odłóż bieżącą bazę,
+wstaw starą, uruchom `opencode session list`, w razie potrzeby
+`opencode session export <id> > ses.json`, potem przywróć bieżącą bazę i
+`opencode session import ses.json`. Prościej: zostaw ją jako archiwum —
+`git log` i ten plik wystarczają do odtworzenia stanu.
 
 ### Gdy model zniknie z katalogu
 
@@ -437,7 +465,7 @@ Projekt i tak jest odtwarzalny, bo stan trzyma repo:
    aktualne `avr-size`, zasady SRAM.
 3. `git log --oneline -15` pokazuje stan i drogę dojścia (`d116ecd` = 2.0 WIP:
    szybkie AUTO, pamięć per-pasmowa).
-4. `.\build.ps1` weryfikuje, że drzewo się kompiluje.
+4. `./build.sh` weryfikuje, że drzewo się kompiluje.
 
 Dlatego **po każdej większej zmianie aktualizuj ten plik i nagłówek wersji
 w `ATU_500.ino`** — to one są „pamięcią projektu", niezależną od modelu.
@@ -449,22 +477,18 @@ ale **pusty kontekst rozmowy**. Model nie pamięta wcześniejszych ustaleń, dop
 nie wczyta `AGENTS.md`, `git log` i plików źródłowych. Stara sesja zostaje
 nietknięta — nic nie jest usuwane.
 
-**Powrót do sesji**: polecenie „Search sessions" (`command.session.search`).
-Z terminala (CLI nie ma w PATH, wołaj pełną ścieżką):
+**Powrót do sesji**: polecenie „Search sessions" w TUI, albo z terminala:
 
-```powershell
-$cli = "C:\Users\witol\AppData\Local\Programs\ai.opencode.desktop\resources\opencode-cli.exe"
-& $cli session list                     # sesje w tym projekcie
-& $cli session export ses_... > ses.json
-& $cli session import ses.json
+```bash
+opencode session list                  # sesje w tym projekcie (bieżący katalog)
+opencode session export ses_... > ses.json
+opencode session import ses.json
 ```
 
-**Nazywanie**: polecenie „Rename session" (`command.session.rename`).
-Domyślne tytuły (`New session - 2026-11-11T...`) generuje tani model i bywają
-bez sensu — warto zmienić na coś w stylu
-`ATU_500 2.0 WIP — AUTO, Band Data, Pololu ISP`.
-Programowo: `PATCH /api/session/<id>` z `{"title": "..."}`; z PowerShella 5.1
-cytowanie JSON-a do natywnego exe jest zawodne — wygodniej w GUI.
+**Nazywanie**: polecenie „Rename session". Domyślne tytuły
+(`New session - 2026-11-11T...`) generuje tani model i bywają bez sensu —
+warto zmienić na coś w stylu `ATU_500 2.0 WIP — AUTO, Band Data, Pololu ISP`.
+Programowo: `opencode api patch /api/session/<id> --data '{"title":"..."}'`.
 
 **Rytm pracy (dla szybkości):**
 
@@ -486,26 +510,32 @@ folderu projektu zostawia sesję przy starej ścieżce — służy do tego
 
 ### Kopia zapasowa sesji
 
-Baza jest zablokowana, gdy aplikacja działa — **najpierw zamknij OpenCode**.
+Baza jest zablokowana, gdy działa usługa w tle — **najpierw zatrzymaj OpenCode**
+(`opencode service stop` albo zamknij TUI i sprawdź `opencode service status`).
 Kopiuj wszystkie trzy pliki (`-wal`/`-shm` zawierają najnowsze wiadomości):
 
-```powershell
-$src = "$env:USERPROFILE\.local\share\opencode"
-$dst = "D:\backup\opencode-2026-11-11"
-New-Item -ItemType Directory -Force -Path $dst | Out-Null
-Copy-Item "$src\opencode.db","$src\opencode.db-wal","$src\opencode.db-shm" $dst -Force
+```bash
+src="$HOME/.local/share/opencode"
+dst="$HOME/backup/opencode-$(date +%F)"
+mkdir -p "$dst"
+cp "$src"/opencode.db* "$dst"/
 ```
 
-Odtworzenie: skopiuj pliki z powrotem na tę samą ścieżkę przy zamkniętej aplikacji.
+Odtworzenie: skopiuj pliki z powrotem na tę samą ścieżkę przy zatrzymanej usłudze.
+Bezpieczniejsza kopia pojedynczego pliku (bez zamykania): `sqlite3 opencode.db ".backup /ścieżka/kopia.db"`
+— ale i tak lepiej zatrzymać usługę, żeby nie kopiować w trakcie zapisu.
 
 ### Sprawdzenie, czy jesteś zalogowany
 
 Bez konta tabele `account`, `account_state`, `control_account` i `credential`
-w `opencode.db` są **puste** (0 wierszy). Stan na 2026-11-11: brak konta, brak
-zapisanych kluczy API, brak `auth.json`. Jeśli kiedykolwiek pojawi się
-`%USERPROFILE%\.config\opencode\auth.json` — to znaczy, że podłączono dostawcę
-przez `/connect`.
+w `opencode.db` są **puste** (0 wierszy). Stan na 2026-11-15: brak konta, brak
+zapisanych kluczy API, brak `~/.config/opencode/auth.json`. Jeśli kiedykolwiek
+pojawi się `auth.json` — to znaczy, że podłączono dostawcę przez `/connect`.
 
-> `%USERPROFILE%\.config\opencode\service.json` zawiera `password` — to hasło
+Weryfikacja bez zaglądania do bazy: `opencode auth list` (dostawcy/klucze)
+i `opencode models` (co widzi katalog). Logi: `~/.local/share/opencode/log/opencode.log`
+— filtruj `role=cli` (klient/TUI) i `role=server` (sesje, narzędzia).
+
+> `~/.config/opencode/service.json` zawiera `password` — to hasło
 > **lokalnej usługi** OpenCode (chroni API na `127.0.0.1` przed innymi procesami),
 > nie dane konta. Nie wysyłaj tego pliku nigdzie.

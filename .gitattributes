@@ -1,7 +1,11 @@
 # Normalizacja końcówek linii
 #   - w repozytorium: LF
-#   - w katalogu roboczym: CRLF (Windows / Eclipse / Sloeber)
+#   - w katalogu roboczym: CRLF (Windows / Eclipse / Sloeber, edytory Windows)
 * text=auto eol=crlf
+
+# Skrypty muszą mieć LF — inaczej "bad interpreter: /bin/bash^M" w WSL/Linux
+*.sh text eol=lf
+Makefile text eol=lf
 
 # Artefakty binarne (i tak są w .gitignore) — bez konwersji
 *.hex binary
