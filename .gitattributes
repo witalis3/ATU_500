@@ -6,6 +6,8 @@
 # Skrypty muszą mieć LF — inaczej "bad interpreter: /bin/bash^M" w WSL/Linux
 *.sh text eol=lf
 Makefile text eol=lf
+# Reguły udev: CRLF na końcu linii psuje dopasowanie atrybutów
+*.rules text eol=lf
 
 # Artefakty binarne (i tak są w .gitignore) — bez konwersji
 *.hex binary
