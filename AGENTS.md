@@ -349,9 +349,9 @@ COM (`Programming Port` = COM14, `TTL Serial Port` = COM15), w WSL **żadnego**
 nie widać, dopóki nie przypniesz go przez `usbipd-win`:
 
 ```powershell
-usbipd list                                   # z Windows (PowerShell)
-usbipd bind --busid 2-1                       # raz na dany port fizyczny
-usbipd attach --wsl --busid 2-1               # Programming Port = ISP
+usbipd list                                   # BUSID programatora (obecnie 6-4, 1ffb:00bb)
+usbipd bind --busid 6-4                       # raz na dany port fizyczny — WYMAGA ADMINA
+usbipd attach --wsl --busid 6-4               # Programming Port = ISP (admin niepotrzebny)
 ```
 
 | Interfejs | W WSL | Do czego |
@@ -359,13 +359,28 @@ usbipd attach --wsl --busid 2-1               # Programming Port = ISP
 | Pololu ... **Programming Port** | `/dev/ttyACM0` | ISP przez programator (STK500v2) |
 | Pololu ... TTL Serial Port | `/dev/ttyACM1` | zwykły UART do TX/RX płytki (`Serial`, monitor) |
 
+Sprawdzone 2026-11-15 (usbipd-win 5.3.0):
+
+- `usbipd.exe` leży w `C:\Program Files\usbipd-win\` i jest w **maszynowym**
+  PATH — po instalacji **otwórz nowe okno PowerShell**, bo stare ma PATH
+  z pamięci (`usbipd : The term 'usbipd' is not recognized`). Awaryjnie:
+  pełna ścieżka `& "C:\Program Files\usbipd-win\usbipd.exe" list`.
+- `bind` bez podniesionych uprawnień kończy się `error: Access denied; this
+  operation requires administrator privileges` — uruchom PowerShell jako
+  administrator. `attach` admina nie wymaga.
+- Jeśli `bind` ostrzega `Unknown USB filter 'hhdusbh64' may be incompatible`,
+  użyj `usbipd bind --busid 6-4 --force`.
+- BUSID zależy od **fizycznego portu USB** (przepięcie do innego gniazda =
+  nowy BUSID, ale `bind` zostaje przy starym porcie).
 - Po `attach` urządzenie znika z Windows — do `avrdude.exe`/Sloebera po stronie
   Windows trzeba je najpierw `usbipd detach`.
-- Uprawnienia: użytkownik musi być w grupie **`dialout`**
-  (`sudo usermod -aG dialout $USER`, potem restart sesji WSL). Objaw braku:
-  `Permission denied` na `/dev/ttyACM0`.
+- Uprawnienia: grupa **`dialout`** (`sudo usermod -aG dialout $USER`).
+  Sprawdzenie: `id -nG | grep dialout`. Jeśli jest w `/etc/group`, ale nie
+  w `id` (stara sesja logowania), **nie trzeba restartować WSL** — wystarczy
+  `sg dialout -c "./build.sh --upload"` albo `newgrp dialout`.
 - Numeracja `ttyACM*` zależy od kolejności przypinania — dlatego `build.sh`
-  szuka interfejsu po nazwie (`udevadm`, „Programming"), a `-p` pozwala wymusić.
+  szuka interfejsu po nazwie (`udevadm ID_MODEL` → sysfs
+  `.../device/interface`), a `-p` pozwala wymusić.
 - `-b` nie ma znaczenia dla portu Programming (USB CDC), działa 57600 i 115200.
 
 Sprawdzenie łączności (nic nie zapisuje):

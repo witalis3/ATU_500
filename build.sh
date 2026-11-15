@@ -93,22 +93,35 @@ if [ "$UPLOAD" = "1" ]; then
 	if [ -z "$PORT" ]; then
 		# Programator Pololu wystawia dwa interfejsy CDC: Programming Port
 		# (ISP) i TTL Serial Port (UART plytki). Bierzemy Programming.
+		# WSL ma okrojony udev, wiec sprawdzamy trzy zrodla: udevadm
+		# (ID_MODEL), nazwe interfejsu w sysfs i — awaryjnie — kolejnosc
+		# (Programming Port to zwykle pierwszy, /dev/ttyACM0).
+		CANDIDATES=0
 		for dev in /dev/ttyACM*; do
 			[ -e "$dev" ] || continue
-			info="$(udevadm info -q property -n "$dev" 2>/dev/null || true)"
-			if echo "$info" | grep -qi 'programming'; then
+			CANDIDATES=$((CANDIDATES + 1))
+			base="$(basename "$dev")"
+			label="$(udevadm info -q property -n "$dev" 2>/dev/null | sed -n 's/^ID_MODEL=//p')"
+			[ -z "$label" ] && label="$(cat "/sys/class/tty/$base/device/interface" 2>/dev/null || true)"
+			if echo "$label" | grep -qi 'programming'; then
 				PORT="$dev"
 				break
 			fi
 			[ -z "${PORT_FALLBACK:-}" ] && PORT_FALLBACK="$dev"
 		done
+		if [ -z "$PORT" ] && [ "$CANDIDATES" -gt 1 ]; then
+			echo "Uwaga: nie rozpoznano interfejsu Programming — biore $PORT_FALLBACK" >&2
+			echo "       (jesli avrdude nie odpowie, podaj -p recznie)" >&2
+		fi
 		[ -z "$PORT" ] && PORT="${PORT_FALLBACK:-}"
 	fi
 
 	if [ -z "$PORT" ]; then
 		echo "Nie znaleziono programatora (/dev/ttyACM*)." >&2
-		echo "W WSL przypnij port z Windows:" >&2
-		echo "  usbipd list; usbipd attach --wsl --busid X-Y   # Programming Port" >&2
+		echo "W WSL przypnij port z Windows (PowerShell jako Administrator):" >&2
+		echo "  usbipd list                                  # BUSID programatora" >&2
+		echo "  usbipd bind --busid 6-4                      # raz, wymaga admina" >&2
+		echo "  usbipd attach --wsl --busid 6-4              # Programming Port" >&2
 		echo "albo podaj port recznie: ./build.sh --upload -p /dev/ttyACM0" >&2
 		exit 1
 	fi
