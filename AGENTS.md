@@ -387,6 +387,20 @@ Sprawdzone 2026-11-15 (usbipd-win 5.3.0):
   `ttyACM1` → `03`. `build.sh` bierze najniższy numer, `-p` pozwala wymusić.
 - `-b` nie ma znaczenia dla portu Programming (USB CDC), działa 57600 i 115200.
 
+**Stan 2026-11-15: działa** — `usbipd bind` (admin, `--force` przy ostrzeżeniu
+o `hhdusbh64`) → `usbipd attach --wsl --busid 6-4` → `./build.sh --upload`
+zapisało `28430 bytes of flash verified`, EEPROM przeżył (EESAVE).
+
+- `attach` **nie przeżywa** restartu WSL/Windows — po `wsl --shutdown` trzeba
+  `usbipd attach` ponownie (BUSID 6-4 dla tego samego gniazda USB).
+- Sesja agenta (usługa OpenCode) startuje przy starcie WSL i **nie dostaje**
+  grupy `dialout` do końca życia instancji — `avrdude` z niej kończy się
+  `Permission denied`. Wgrywanie uruchamiaj w swojej powłoce po
+  `su - $USER`, albo poproś użytkownika o `sudo chmod a+rw /dev/ttyACM0`.
+- Podgląd `Serial` (115200) idzie przez drugi interfejs,
+  `/dev/ttyACM1` (TTL Serial); ISP go nie zajmuje:
+  `stty -F /dev/ttyACM1 115200 raw -echo && cat /dev/ttyACM1`.
+
 Sprawdzenie łączności (nic nie zapisuje):
 
 ```bash
