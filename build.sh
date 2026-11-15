@@ -93,25 +93,33 @@ if [ "$UPLOAD" = "1" ]; then
 	if [ -z "$PORT" ]; then
 		# Programator Pololu wystawia dwa interfejsy CDC: Programming Port
 		# (ISP) i TTL Serial Port (UART plytki). Bierzemy Programming.
-		# WSL ma okrojony udev, wiec sprawdzamy trzy zrodla: udevadm
-		# (ID_MODEL), nazwe interfejsu w sysfs i — awaryjnie — kolejnosc
-		# (Programming Port to zwykle pierwszy, /dev/ttyACM0).
+		# WSL ma okrojony udev: ID_MODEL jest ten sam dla obu portow
+		# ("Pololu_USB_AVR_Programmer_v2.1"), wiec rozpoznajemy po numerze
+		# interfejsu USB — Programming Port to para 0/1 (najnizszy numer),
+		# TTL Serial to 2/3. Sprawdzone 2026-11-15: ACM0=01, ACM1=03.
+		BEST_IF=999
 		CANDIDATES=0
 		for dev in /dev/ttyACM*; do
 			[ -e "$dev" ] || continue
 			CANDIDATES=$((CANDIDATES + 1))
 			base="$(basename "$dev")"
 			label="$(udevadm info -q property -n "$dev" 2>/dev/null | sed -n 's/^ID_MODEL=//p')"
-			[ -z "$label" ] && label="$(cat "/sys/class/tty/$base/device/interface" 2>/dev/null || true)"
+			label="$label $(cat "/sys/class/tty/$base/device/interface" 2>/dev/null || true)"
+			if_num="$(cat "/sys/class/tty/$base/device/bInterfaceNumber" 2>/dev/null || true)"
+			if_num=$((16#${if_num:-ff}))
 			if echo "$label" | grep -qi 'programming'; then
 				PORT="$dev"
 				break
 			fi
-			[ -z "${PORT_FALLBACK:-}" ] && PORT_FALLBACK="$dev"
+			if [ "$if_num" -lt "$BEST_IF" ]; then
+				BEST_IF="$if_num"
+				PORT_FALLBACK="$dev"
+			fi
 		done
 		if [ -z "$PORT" ] && [ "$CANDIDATES" -gt 1 ]; then
-			echo "Uwaga: nie rozpoznano interfejsu Programming — biore $PORT_FALLBACK" >&2
-			echo "       (jesli avrdude nie odpowie, podaj -p recznie)" >&2
+			echo "Uwaga: nie rozpoznano interfejsu Programming po nazwie — biore" >&2
+			echo "       $PORT_FALLBACK (najnizszy numer interfejsu USB)." >&2
+			echo "       Jesli avrdude nie odpowie, podaj -p recznie." >&2
 		fi
 		[ -z "$PORT" ] && PORT="${PORT_FALLBACK:-}"
 	fi
@@ -128,6 +136,15 @@ if [ "$UPLOAD" = "1" ]; then
 
 	echo
 	echo "Wgrywanie na $PORT (ISP, Pololu/STK500v2, bez -D) ..."
+	# Grupa dialout jest w /etc/group, ale stara sesja WSL moze jej nie miec.
+	if [ ! -w "$PORT" ]; then
+		echo "Brak uprawnien do $PORT (grupa dialout)." >&2
+		echo "  w /etc/group: $(getent group dialout)" >&2
+		echo "  w tej sesji:  $(id -nG)" >&2
+		echo "Nowe logowanie: su - $USER (albo restart WSL), potem ./build.sh --upload" >&2
+		echo "Tymczasowo:     sudo chmod a+rw $PORT  (wraca po odlaczeniu USB)" >&2
+		exit 1
+	fi
 	# Bez -D: przy ISP wymagany jest chip erase (flash programuje sie tylko 1->0).
 	# EEPROM chroni EESAVE w hfuse, wiec zapisane strojenia ATU zostaja.
 	"$AVRDUDE_DIR/bin/avrdude" -C "$AVRDUDE_DIR/etc/avrdude.conf" -v \

@@ -376,11 +376,15 @@ Sprawdzone 2026-11-15 (usbipd-win 5.3.0):
   Windows trzeba je najpierw `usbipd detach`.
 - Uprawnienia: grupa **`dialout`** (`sudo usermod -aG dialout $USER`).
   Sprawdzenie: `id -nG | grep dialout`. Jeśli jest w `/etc/group`, ale nie
-  w `id` (stara sesja logowania), **nie trzeba restartować WSL** — wystarczy
-  `sg dialout -c "./build.sh --upload"` albo `newgrp dialout`.
-- Numeracja `ttyACM*` zależy od kolejności przypinania — dlatego `build.sh`
-  szuka interfejsu po nazwie (`udevadm ID_MODEL` → sysfs
-  `.../device/interface`), a `-p` pozwala wymusić.
+  w `id` (stara sesja logowania), nowe grupy dostaniesz tylko w nowym
+  logowaniu: `su - $USER` albo restart WSL (`wsl --shutdown`).
+  **`sg`/`newgrp` w Ubuntu 26.04 nie istnieją** (nie ma ich w PATH).
+  Tymczasowo: `sudo chmod a+rw /dev/ttyACM0` (wraca po odłączeniu USB).
+- Numeracja `ttyACM*` zależy od kolejności przypinania, a w WSL `udev` daje
+  **ten sam** `ID_MODEL` dla obu interfejsów, więc rozpoznajemy po numerze
+  interfejsu USB: **Programming Port = para 0/1** (niższy numer),
+  TTL Serial = para 2/3. Sprawdzone: `ttyACM0` → `bInterfaceNumber=01`,
+  `ttyACM1` → `03`. `build.sh` bierze najniższy numer, `-p` pozwala wymusić.
 - `-b` nie ma znaczenia dla portu Programming (USB CDC), działa 57600 i 115200.
 
 Sprawdzenie łączności (nic nie zapisuje):
