@@ -496,6 +496,39 @@ Zasady, żeby Sloeber nie psuł repo:
   (`.gitattributes` trzyma `eol=crlf`, ale zapis z Windowsa omija gita).
 - Zrzuty z chipa i `Release/` **nie są commitowane** (`.gitignore`).
 
+### Fałszywe błędy CDT: „Method 'print' could not be resolved"
+
+Objaw: po otwarciu projektu Sloeber pokazuje **~200 błędów**, praktycznie
+wszystkie na `.print` / `.println` (`lcd.print(buf);` itd.), mimo że
+`./build.sh` kompiluje bez ostrzeżeń. To **nie jest błąd kodu**.
+
+Przyczyna: `Print.h` z core zaczyna się od `#include <inttypes.h>` i
+`#include <stdio.h>`. W Sloeberze nigdy nie budujemy, więc `Release/` i
+`makefile` nie istnieją, a jedyny provider ustawień języka
+(`Arduino Compiler Settings`, `${COMMAND} -E -P -v -dD ...`) nie ma skąd
+wziąć komendy kompilatora. Bez ścieżek wbudowanych avr-gcc te nagłówki nie
+są znajdowane, klasa `Print` nie powstaje w indeksie, a `Print` jest bazą
+dla `LiquidCrystal_I2C` **oraz** `Stream → HardwareSerial` — stąd błąd przy
+każdym `lcd.print()` i `Serial.print()`.
+
+Rozwiązanie (szczegóły w `tools/sloeber/README.md`): `.settings/language.settings.xml`
+ma trzy `entry kind="includePath"` do katalogów avr-gcc 7.3.0 z pakietu
+Sloebera, makra (`F_CPU`, `ARDUINO`, `ARDUINO_ARCH_AVR`, `ARDUINO_AVR_NANO`,
+`__AVR_ATmega328P__`, `__IN_ECLIPSE__`) oraz provider z **literalną** ścieżką
+`avr-g++.exe` zamiast `${COMMAND}` (działa bez builda). `.settings/` jest
+w `.gitignore` i Sloeber potrafi ten plik przepisać — źródło prawdy leży
+w repo, przywracanie:
+
+```bash
+cp tools/sloeber/language.settings.xml .settings/language.settings.xml   # przy zamkniętym Sloeberze
+```
+
+Po podmianie: `Project → C/C++ Index → Rebuild`. Kontrola: `Properties →
+C/C++ General → Preprocessor Include Paths → Entries` pokazuje trzy ścieżki
+avr-gcc, `Problems` (filtr C/C++) jest pusty, `F3` na `lcd.print` prowadzi
+do `Print.h`. Jeśli zmieni się wersja toolchainu w Sloeberze, podmień
+`7.3.0-atmel3.6.1-arduino7` w tym pliku.
+
 ## Git
 
 - Repo w katalogu projektu. Historia: `git log --oneline -15`.

@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<project>
+	<configuration id="io.sloeber.core.sketch.0" name="Release">
+		<!-- Sciezki wbudowane avr-gcc. Bez nich indekser CDT nie widzi <inttypes.h>/<stdio.h>,
+		     wiec klasa Print (core) nie powstaje i kazde lcd.print()/Serial.print() daje
+		     "Method 'print' could not be resolved" (ok. 200 falszywych bledow).
+		     Wersja zrodlowa: tools/sloeber/language.settings.xml -->
+		<entry kind="includePath" name="D:/Sloeber443/arduinoPlugin/packages/arduino/tools/avr-gcc/7.3.0-atmel3.6.1-arduino7/avr/include"/>
+		<entry kind="includePath" name="D:/Sloeber443/arduinoPlugin/packages/arduino/tools/avr-gcc/7.3.0-atmel3.6.1-arduino7/lib/gcc/avr/7.3.0/include"/>
+		<entry kind="includePath" name="D:/Sloeber443/arduinoPlugin/packages/arduino/tools/avr-gcc/7.3.0-atmel3.6.1-arduino7/lib/gcc/avr/7.3.0/include-fixed"/>
+		<entry kind="macro" name="F_CPU" value="16000000L"/>
+		<entry kind="macro" name="ARDUINO" value="10806"/>
+		<entry kind="macro" name="ARDUINO_ARCH_AVR" value="1"/>
+		<entry kind="macro" name="ARDUINO_AVR_NANO" value="1"/>
+		<entry kind="macro" name="__AVR_ATmega328P__" value="1"/>
+		<entry kind="macro" name="__IN_ECLIPSE__" value="1"/>
+		<extension point="org.eclipse.cdt.core.LanguageSettingsProvider">
+			<provider class="io.sloeber.core.toolchain.ArduinoLanguageProvider" console="false" env-hash="-480940005062632854" id="io.sloeber.languageSettingsProvider" keep-relative-paths="false" name="Arduino Compiler Settings" parameter="&quot;D:/Sloeber443/arduinoPlugin/packages/arduino/tools/avr-gcc/7.3.0-atmel3.6.1-arduino7/bin/avr-g++.exe&quot; -mmcu=atmega328p -DF_CPU=16000000L -DARDUINO=10806 -D__IN_ECLIPSE__ -E -P -v -dD &quot;${INPUTS}&quot;" prefer-non-shared="true">
+				<language-scope id="org.eclipse.cdt.core.gcc"/>
+				<language-scope id="org.eclipse.cdt.core.g++"/>
+			</provider>
+		</extension>
+	</configuration>
+</project>
