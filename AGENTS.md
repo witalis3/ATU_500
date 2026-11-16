@@ -529,6 +529,44 @@ avr-gcc, `Problems` (filtr C/C++) jest pusty, `F3` na `lcd.print` prowadzi
 do `Print.h`. Jeśli zmieni się wersja toolchainu w Sloeberze, podmień
 `7.3.0-atmel3.6.1-arduino7` w tym pliku.
 
+**Druga przyczyna (ta większa): zindeksowany `build/`.** CDT indeksuje
+**wszystko** w katalogu projektu, a `build/` zawiera kopie źródeł
+(`build/sketch/ATU_500.ino.cpp`, `build/sketch/sloeber.ino.cpp`, biblioteki,
+core). Każdy symbol istnieje więc w indeksie dwa razy i CDT zgłasza
+`multiple definition of 'sample_fwd_ref(...)'`, `... 'mode_b'`,
+`... '__vector_9'` itd. (w pliku markerów Eclipse było 58 takich), a w ślad
+za tym lawina `Field ... could not be resolved` / `Invalid arguments ...`
+— bo name lookup po zdublowanych definicjach przestaje działać. Objaw
+diagnostyczny w `<workspace>/.metadata/.log`:
+
+```
+Indexed 'ATU_500' (44 sources, 114 headers) ... 0 unresolved inclusions;
+24 syntax errors; 117 unresolved names (0,44%)
+```
+
+`0 unresolved inclusions` = ścieżki z `tools/sloeber/language.settings.xml`
+działają; problem jest w zdublowanych źródłach.
+
+Rozwiązanie: w `.cproject` (`sourceEntries`) jest wykluczenie
+`build|Release|Debug|dumps|...` — dzięki temu indeks widzi tylko prawdziwe
+źródła. Sloeber potrafi ten wpis zgubić przy przepisaniu `.cproject`; wtedy
+przywróć go `git checkout -- .cproject` i przeindeksuj
+(`Project → C/C++ Index → Rebuild`). Uwaga: `../build` nadal jest katalogiem
+budowania `arduino-cli` — wykluczenie dotyczy tylko indeksu i nie zmienia
+`build.sh`.
+
+Trwałe rozwiązanie alternatywne: trzymać artefakty poza projektem
+(`arduino-cli --build-path ~/.cache/atu500`) — wtedy Eclipse nie ma czego
+dublować. Nie zrobione, bo `build/` jest częścią obecnej konwersji projektu
+(`build.sh`, historia rozmiarów).
+
+Zostaną jeszcze **ostrzeżenia Codan** w rodzaju `Unused static function
+'correction'` / `Unused declaration of variable 'max_for_start'` — to nie są
+błędy kompilacji (funkcje `static` w `.ino` bywają używane tylko zależnie od
+`#ifdef DEBUG`). Można je wyciszyć: `Properties → C/C++ General → Code
+Analysis → Use project settings` i odznaczyć *Unused static function* /
+*Unused declaration*.
+
 ## Git
 
 - Repo w katalogu projektu. Historia: `git log --oneline -15`.

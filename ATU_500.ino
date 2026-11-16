@@ -175,10 +175,6 @@ static const uint16_t IND_NH[7] PROGMEM = { 50, 100, 220, 450, 1000, 2200, 4400 
  * w środku bramy) dawał zaniżenie o kilka % = biny 27 zamiast 32. */
 #define FREQ_SAMPLES       3
 
-/* ToDo Nieaktualne? Próg "złego SWR" przy auto-detekcji anteny.
- * Jeśli po TX start zmierzony SWR > tej wartości, ATU testuje banki
- * dla bieżącego binu (jak przy TUNE). */
-
 /* SWR powyżej tej wartości → PA wymaga ochrony (tłumik 6 dB). */
 #define AUTO_SWR_PROTECT_THRESHOLD  3.0f
 
@@ -1071,7 +1067,7 @@ void setup() {
 	lcd.backlight();
 	lcd_backlight_last_activity_ms = millis();
 
-#ifdef DEBUG or CZAS_STROJENIA
+#if defined(DEBUG) || defined(CZAS_STROJENIA)
 	Serial.begin(115200);
 	Serial.println(F("setup poczatek"));
 #endif
