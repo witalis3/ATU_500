@@ -231,6 +231,15 @@ Bounce bypass_b = Bounce();
 bool bypass_flag = false; /* true = wszystkie przekaźniki OFF */
 Bounce mode_b = Bounce();	// przycisk zmiany wyświetlania
 
+/* Prototypy funkcji używanych w tym pliku przed ich definicją.
+ * arduino-cli generuje je sam do build/sketch/ATU_500.ino.cpp, więc dla
+ * kompilacji są zbędne — ale Sloeber/C DT parsuje sam plik .ino i bez nich
+ * raportuje "'tune_request' was not declared in this scope" oraz kaskadę
+ * fałszywych błędów w indeksie. Definicje: tune_request() ~2044,
+ * measure_power_w() ~2049. */
+static inline void tune_request(bool active);
+static float measure_power_w(void);
+
 /* =========================================================================
  *  Pomiar częstotliwości — własny licznik, bez biblioteki FreqCounter.
  *

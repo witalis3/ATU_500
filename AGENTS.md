@@ -567,6 +567,34 @@ błędy kompilacji (funkcje `static` w `.ino` bywają używane tylko zależnie o
 Analysis → Use project settings` i odznaczyć *Unused static function* /
 *Unused declaration*.
 
+**Trzecia przyczyna: `.ino` parsowany bez prototypów.** CDT indeksuje
+`ATU_500.ino` jako **osobny plik**, bez prototypów, które `arduino-cli`
+dokleja do `build/sketch/ATU_500.ino.cpp`. Tak samo zachowa się `avr-g++`
+uruchomiony na samym `.ino`:
+
+```bash
+avr-g++ -fsyntax-only -std=gnu++11 -mmcu=atmega328p -x c++ ATU_500.ino \
+  -I.../cores/arduino -I.../variants/eightanaloginputs ...
+# ATU_500.ino:1468: error: 'tune_request' was not declared in this scope
+# ATU_500.ino:1419: error: 'measure_power_w' was not declared in this scope
+```
+
+Dlatego w `.ino` (za deklaracjami `Bounce`, ~linia 234) stoją dwa prototypy:
+`static inline void tune_request(bool active);` i
+`static float measure_power_w(void);`. Dla kompilacji są zbędne (rozmiar
+bez zmian: 28430 B), ale dzięki nim samodzielny parse jest czysty i indeks
+nie generuje kaskady „could not be resolved". Jeśli dojdzie funkcja używana
+przed definicją — dopisz prototyp w tym samym miejscu.
+
+**Markery `multiple definition of ...` są ze starego builda Sloebera.**
+Gdy Sloeber budował, `make` kompilował także kopie źródeł z `build/` i
+wywalał `multiple definition of 'sample_fwd_ref(...)'`, `'mode_b'`,
+`'__vector_9'` (razem z `make: *** [makefile:129: ATU_500.elf] Error 1`).
+Takie markery nie mają przypisanego zasobu (są z konsoli), nie znikają po
+przeindeksowaniu i trzeba je usunąć ręcznie: w `Problems` `Ctrl+A` →
+prawy klik → `Delete`. Nie budować w Sloeberze (`build/` jest już
+wykluczony z `sourceEntries`, więc teoretycznie nie wrócą).
+
 ## Git
 
 - Repo w katalogu projektu. Historia: `git log --oneline -15`.
