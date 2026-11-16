@@ -194,6 +194,23 @@
  *   	  zasada co dla etapu 2; kosztował 102 pomiary (~2,7 s) i dał
  *   	  rl=441 przy 2033 z 2D LsCp
  *   	- razem w tym przebiegu ~4 s mniej, zwycięzca bez zmian
+ *   2.0 WIP cd.13 (2026-11-16)
+ *   	- auto-check nie podmienia dobrego dopasowania na wpis z EEPROM:
+ *   	  gdy bieżące przekaźniki dają SWR < 1.5, auto-load jest pomijany,
+ *   	  a stan "adoptowany" dla zmierzonego binu (applied_bin = bin,
+ *   	  applied_bank = -1, bez wpisu w EEPROM). Objaw z 2026-11-16:
+ *   	  3.510 MHz -> bin 10 bank 2 (SWR 1,27), po QSY na 3.525 MHz
+ *   	  (bin 11) nadal SWR 1,09, ale następne nadawanie ładowało
+ *   	  bank 0 binu 11 (SWR 48) i SWR skakał 1,1 -> 43
+ *   	- dobra SWR nie kończy auto-checku, dopóki nie ma pomiaru
+ *   	  częstotliwości (pierwsze ~70 ms TX) — wcześniej akceptował
+ *   	  pomiar z nieaktualnym applied_bin, więc stan przekaźników nie
+ *   	  był przypisany do właściwego binu
+ *   	- LCD tryb 1: bank pokazywany tylko gdy dotyczy tego samego binu
+ *   	  co numer (koniec "#11b2" dla binu 11 z bankiem z binu 10)
+ *   	- przerwane TUNE (ATU_ABORTED) przywraca dopasowanie sprzed
+ *   	  naciśnięcia TUNE; wcześniej ind/cap zostawały 0/0, update_rel()
+ *   	  otwierał wszystkie L i C, a SWR po aborcie skakał > 10
  */
 
 /* Arduino.h MUSI być przed stałymi poniżej: bez niego uint16_t nie jest
@@ -236,7 +253,7 @@ static const uint16_t IND_NH[8] PROGMEM = { 50, 100, 220, 450, 1000, 2200, 4400,
 /* Wersja firmware i data wersji — pokazywane na LCD przy starcie:
  * górna linia = FW_VERSION, dolna = FW_DATE. Utrzymywać zgodnie
  * z ostatnim wpisem w "Historii zmian" na górze tego pliku. */
-#define FW_VERSION  "2.0 WIP cd.12"
+#define FW_VERSION  "2.0 WIP cd.13"
 #define FW_DATE     "2026-11-16"
 /* Pomiar częstotliwości — Timer1 liczy impulsy T1 (D5) za dzielnikiem /8,
  * bramę odmierza Timer2 (przerwanie przepełnienia). Kalibracja z testów:
@@ -1640,12 +1657,20 @@ void loop() {
 			int  bin       = have_freq ?
 					freq_to_bin_hyst(current_freq_hz, applied_bin) : -1;
 			bool relays_changed = false;
+			/* Bieżące przekaźniki dają już dobry SWR? Wtedy NIE wolno
+			 * podmieniać ich na wpis z EEPROM — auto-load ma tylko
+			 * leczyć zły stan. Po QSY o jeden bin (np. 3.510 -> 3.525)
+			 * poprzednia konfiguracja często nadal pasuje; ładowanie
+			 * wtedy zapisanego banku nowego binu psuło dopasowanie
+			 * (2026-11-16: SWR 1,09 -> 43 po jednym nadawaniu). */
+			bool swr_good_now = (adc_fwd >= 50)
+					&& (swr < AUTO_SWR_SEARCH_THRESHOLD);
 
-			/* 1) Szybkie wczytanie konfiguracji dla zmierzonego binu.
+			/* 1) Wczytanie konfiguracji dla zmierzonego binu.
 			 * Bank wybiera load_bin_bank(): ostatnio zaakceptowany dla
 			 * tego binu/pasma, nie zawsze bank 0 (inna antena).
 			 * Gdy konfiguracja już jest ustawiona, nic nie klikamy. */
-			if (have_freq && bin >= 0 && bin != applied_bin) {
+			if (have_freq && bin >= 0 && bin != applied_bin && !swr_good_now) {
 				atu_point_t p;
 				uint8_t bank = 0;
 				if (load_bin_bank((uint8_t) bin, &p, &bank)) {
@@ -1673,25 +1698,39 @@ void loop() {
 #endif
 				}
 			}
+			/* 1b) Dobry SWR, a na przekaźnikach konfiguracja wczytana
+			 * dla innego binu — to jest poprawny punkt dla TEGO binu.
+			 * Adoptujemy go bez klikania przekaźnikami i bez wpisu
+			 * w EEPROM (bank pozostaje nieznany: "-" na LCD), zamiast
+			 * ładować gorszy zapisany bank. */
+			else if (have_freq && bin >= 0 && bin != applied_bin) {
+				applied_bin  = bin;
+				applied_bank = -1;
+				set_searched(bin);
+			}
 
 			if (relays_changed) {
 				/* Pomiar z tego ticka dotyczy jeszcze starych przekaźników. */
 			} else if (adc_fwd < 50) {
 				/* Za mało sygnału — SWR nieoznaczony, czekamy. */
 			} else if (swr < AUTO_SWR_SEARCH_THRESHOLD) {
-				/* Dobry SWR — decyzja natychmiast, bez czekania na freq. */
-#ifdef DEBUG
-				Serial.print(F("Auto-check: swr="));
-				Serial.print(swr, 2);
-				Serial.print(F(" < 1.5, t="));
-				Serial.print(millis() - tx_start_ms);
-				Serial.println(F(" ms, TUNE_REQUEST OFF"));
-#endif
+				/* Dobry SWR — ochrona PA zdjęta natychmiast. Sprawdzenie
+				 * kończymy jednak dopiero, gdy znamy bin: bez pomiaru
+				 * freq (pierwsze ~70 ms TX) nie da się przypisać stanu
+				 * do właściwego binu i applied_bin zostawał stary. */
 				tune_request(false);
 				need_tune_warning = false;
-				if (have_freq && bin >= 0)
+				if (have_freq && bin >= 0) {
+#ifdef DEBUG
+					Serial.print(F("Auto-check: swr="));
+					Serial.print(swr, 2);
+					Serial.print(F(" < 1.5, t="));
+					Serial.print(millis() - tx_start_ms);
+					Serial.println(F(" ms, TUNE_REQUEST OFF"));
+#endif
 					set_searched(bin);
-				auto_load_done = true;
+					auto_load_done = true;
+				}
 			} else if (swr >= AUTO_SWR_PROTECT_THRESHOLD) {
 				/* >= 3.0 — ochrona PA natychmiast. */
 				tune_request(true);
@@ -1798,6 +1837,13 @@ if (czas - czas_250ms > CZAS_250MS) {
 if (t22ms_flag) {
 
     if (tune_flag) {
+        /* Stan sprzed strojenia — przywracany, gdy strojenie zostanie
+         * przerwane (ATU_ABORTED). Bez tego ind/cap zostają 0/0,
+         * a update_rel() wystawia wszystkie L i C otwarte (SWR po
+         * aborcie skakał powyżej 10). */
+        const uint8_t pre_ls  = ind;
+        const uint8_t pre_cp  = cap;
+        const uint8_t pre_cfg = SW;
         int  freq_bin  = freq_to_bin(current_freq_hz);
         int  band_bin  = band_to_bin(current_band);
         int  used_bin  = -1;
@@ -1978,6 +2024,23 @@ if (t22ms_flag) {
 				Serial.print(save_bin);
 				Serial.print(F(" bank="));
 				Serial.println(slot);
+#endif
+			} else {
+				/* Strojenie przerwane (TUNE) lub nieudane — przekaźniki
+				 * stoją w środku skanu. Przywracamy dopasowanie sprzed
+				 * naciśnięcia TUNE; applied_bin/applied_bank nadal
+				 * opisują ten przywrócony stan, więc następne
+				 * nadawanie nie wczyta innego banku. */
+				ind = pre_ls;
+				cap = pre_cp;
+				SW = 0xFF;	/* wymuś faktyczne ustawienie pinu */
+				set_relays(pre_ls, pre_cp,
+						(pre_cfg <= 1) ? pre_cfg : CONFIG_LSCP);
+#ifdef DEBUG
+				Serial.print(F("TUNE przerwane: przywrocono Ls="));
+				Serial.print(pre_ls);
+				Serial.print(F(" Cp="));
+				Serial.println(pre_cp);
 #endif
 			}
 
@@ -2411,16 +2474,22 @@ if (display_mode == 0) {
 		print_ls_uh(ls_nh);
 } else {
 	/* 6 znaków: bin + slot anteny (bank), np. "   #2b1", " #100b1".
-	 * Slot '-', gdy bank nieznany (np. po BYPASS). */
+	 * Slot '-', gdy bank nieznany (np. po BYPASS). Bank pokazujemy
+	 * TYLKO gdy dotyczy tego samego binu co pokazany numer: po QSY
+	 * (np. 3.510 -> 3.525) bin liczy się z częstotliwości, a
+	 * applied_bank opisuje jeszcze stan poprzedniego binu — mieszanie
+	 * ich dawało "#11b2" dla binu 11, którego bank 2 jest pusty
+	 * (przekaźniki trzymały konfigurację binu 10). */
 	int bin = freq_to_bin_hyst(current_freq_hz, applied_bin);
+	int bank_shown = (bin >= 0 && bin == applied_bin) ? applied_bank : -1;
 	if (bin < 0) {
 		lcd.print(F("  ----"));
 	} else {
 		char buf[7];
 		int n = 6;
 		buf[n] = '\0';
-		buf[--n] = (applied_bank >= 0) ?
-				(char) ('0' + applied_bank) : '-';
+		buf[--n] = (bank_shown >= 0) ?
+				(char) ('0' + bank_shown) : '-';
 		buf[--n] = 'b';
 		int v = bin;
 		do {

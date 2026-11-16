@@ -123,8 +123,8 @@ zarezerwowany dla Sloebera** — `build.sh` go nie dotyka.
 ### Aktualny stan pamięci (build z 2026-11-16, `arduino-cli` 1.6.0)
 
 ```
-Program:   29282 B (89.4% Full)   <-- cd.10: 28338 B, cd.9: 28764 B, cd.8: 28922 B
-Data:        761 B (37.2% Full)   <-- 629 B w Sloeberze! +99 B = nowsze wersje bibliotek
+Program:   29534 B (90.1% Full)   <-- cd.13; cd.12: 29282 B, cd.10: 28338 B,
+Data:        761 B (37.2% Full)       cd.9: 28764 B, cd.8: 28922 B
 ```
 
 **Uwaga: `Data` wzrosło o 99 B względem Sloebera.** Program jest praktycznie
@@ -141,7 +141,7 @@ aplikacji):
 - `Program` → `.text + .data` w odniesieniu do **32 768 B** flasha,
 - `Data` → `.data + .bss + .noinit` w odniesieniu do **2 048 B** SRAM.
 
-Obecnie wolne **~3,5 kB** flasha. Gdyby kiedyś wkładać kość z bootloaderem
+Obecnie wolne **~3,2 kB** flasha. Gdyby kiedyś wkładać kość z bootloaderem
 Arduino, od 32 768 B trzeba odjąć 512 B (optiboot) lub 2 048 B (stary
 ATmegaBOOT); `avr-size` nadal liczyłby procent od 32 768 B, czyli
 **zawyżałby zapas** (86% zamiast ~92%).
@@ -234,6 +234,37 @@ Biny `0..100` to biny częstotliwościowe, `101..111` to biny Band Data
 **Zapamiętywanie** (`remember_bank(bin, bank)`): RAM per bin + EEPROM
 `last_bank`/`last_bin` per pasmo. Wywoływane tylko po akceptacji SWR
 (TUNE, auto-load, auto-search, BYPASS).
+
+**Auto-check nie psuje dobrego dopasowania (2.0 WIP cd.13).** Kolejność
+w auto-checku (`ATU_500.ino`, blok po `AUTO_SWR_CHECK_DELAY_MS`):
+
+1. Jeśli bieżące przekaźniki dają **SWR < 1,5**, auto-load jest **pomijany**,
+   a stan jest „adoptowany" dla zmierzonego binu: `applied_bin = bin`,
+   `applied_bank = -1` (bank nieznany → `-` na LCD). Bez wpisu w EEPROM.
+   Powód: po QSY o jeden bin poprzednia konfiguracja często nadal pasuje
+   (3.510 → 3.525 MHz: SWR 1,27 → 1,09), a bezwarunkowe wczytanie banku
+   nowego binu podmieniało dobry punkt na gorszy (SWR 1,1 → 43).
+2. Dopiero przy złym SWR (`>= 1,5`, w tym nieoznaczonym) wczytywany jest
+   `load_bin_bank(bin)` — auto-load ma **leczyć** zły stan, nie „poprawiać"
+   dobry.
+3. Dobra SWR zdejmuje ochronę PA natychmiast, ale **nie kończy**
+   `auto_load_done`, dopóki nie ma pomiaru częstotliwości (pierwsze ~70 ms
+   TX). Wcześniej akceptacja wypadała przy `freq_fresh == false`, więc
+   `applied_bin` zostawał z poprzedniego binu i LCD pokazywał parę
+   „bin z częstotliwości + bank z innego binu" (np. `#11b2`, mimo że bin 11
+   bank 2 jest pusty).
+
+**LCD tryb 1 (`show_pwr()`):** bank jest pokazywany **tylko wtedy, gdy
+dotyczy tego samego binu** (`bin == applied_bin`), inaczej `-`. To ten sam
+defekt co wyżej — mieszanie binu z częstotliwości i `applied_bank` dawało
+`#11b2` dla binu, który banku 2 nie ma.
+
+**Przerwane TUNE przywraca dopasowanie (cd.13).** `ATU_ABORTED` nie jest
+obsługiwany przez `atu_tune()` (przekaźniki stoją w środku skanu), więc
+`.ino` zapamiętuje `ind/cap/SW` przed strojeniem (`pre_ls/pre_cp/pre_cfg`)
+i po statusie różnym od `ATU_OK` wystawia je z powrotem. Wcześniej
+`ind/cap` zostawały 0/0, a `update_rel()` co 22 ms otwierał wszystkie
+L i C — po aborcie SWR skakał powyżej 10 mimo wcześniejszego dopasowania.
 
 **Auto-szukanie przy SWR ≥ 3.0** (stałe w `ATU_500.ino`):
 - ochrona PA (`tune_request(true)` + „Strojenie!") działa natychmiast,
