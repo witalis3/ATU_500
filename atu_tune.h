@@ -42,6 +42,30 @@ typedef struct {
     uint16_t rl;        /* metryka dopasowania; większa = lepsza */
 } atu_point_t;
 
+/* ---------------------- Log etapów (diagnostyka) ----------------------- */
+
+/* Tryb, w jakim etap został wykonany (pole mode w atu_stage_t). */
+#define ATU_STAGE_ORY     1   /* pełny skan zgrubny ory + square + rect  */
+#define ATU_STAGE_WARM    2   /* start z zapisanej konfiguracji (P3a)    */
+#define ATU_STAGE_HIT     3   /* zapisana konfiguracja już >= RL_DONE    */
+#define ATU_STAGE_2D      4   /* skan 2D + square + rect                 */
+
+#define ATU_STAGE_MAX     4   /* 4 etapy: ory LsCp, ory CpLs, 2D x2      */
+
+typedef struct {
+    uint16_t rl;        /* wynik etapu (rl_db * 100)                    */
+    uint32_t pomiary;   /* ile pomiarów zużył etap                      */
+    uint8_t  cfg;       /* CONFIG_LSCP / CONFIG_CPLS                    */
+    uint8_t  mode;      /* ATU_STAGE_*                                  */
+} atu_stage_t;
+
+/* Przebieg ostatniego strojenia — tylko do logu, algorytm tego nie czyta.
+ * Tablica jest statyczna w atu_tune.cpp (nie w atu_result_t: powiększanie
+ * struktury zwracanej przez wartość kosztowało flash na kopie).
+ * Wskaźnik/indeks ważny do następnego wywołania atu_tune(). */
+uint8_t atu_stage_count(void);
+const atu_stage_t *atu_stage_get(uint8_t i);
+
 typedef struct {
     atu_point_t  best;
     atu_status_t status;
@@ -78,6 +102,10 @@ typedef struct {
 
 /* ---------------------- API główne ------------------------------------- */
 
-atu_result_t atu_tune(const atu_band_params_t *p, const atu_hw_t *hw);
+/* Start "na ciepło" (P3a): zapisana konfiguracja Ls/Cp z EEPROM.
+ * Gdy start == NULL, strojenie zaczyna się od 0,0 jak w oryginale K6JCA.
+ * Start jest używany tylko dla etapu o zgodnej konfiguracji (config). */
+atu_result_t atu_tune(const atu_band_params_t *p, const atu_point_t *start,
+                      const atu_hw_t *hw);
 
 #endif /* ATU_TUNE_H_ */

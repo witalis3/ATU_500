@@ -28,6 +28,8 @@ którego używał Sloeber, więc rozmiary `avr-size` są porównywalne z histori
 **Stan:** 2.0 WIP — przebudowa trybu AUTO: **bank = slot anteny** (0..2),
 zapamiętywanie banku per pasmo w EEPROM, automatyczne szukanie innej anteny
 przy SWR ≥ 3.0 (patrz `git log` i nagłówek `ATU_500.ino`, wpis `2.0 WIP cd.`).
+**Cewki:** pełna obsada Ind1..Ind8 — brakująca L8 = 8,8 µH wlutowana
+2026-11-16, więc bit 7 Ls jest realny (szczegóły w sekcji „EEPROM i banki”).
 
 ## Struktura plików
 
@@ -121,11 +123,11 @@ zarezerwowany dla Sloebera** — `build.sh` go nie dotyka.
 ### Aktualny stan pamięci (build z 2026-11-16, `arduino-cli` 1.6.0)
 
 ```
-Program:   28922 B (88.3% Full)   <-- 28430 B przed przeniesieniem komunikatów na 2. linię
-Data:        730 B (35.6% Full)   <-- 629 B w Sloeberze! +95 B = nowsze wersje bibliotek
+Program:   29282 B (89.4% Full)   <-- cd.10: 28338 B, cd.9: 28764 B, cd.8: 28922 B
+Data:        761 B (37.2% Full)   <-- 629 B w Sloeberze! +99 B = nowsze wersje bibliotek
 ```
 
-**Uwaga: `Data` wzrosło o 95 B względem Sloebera.** Program jest praktycznie
+**Uwaga: `Data` wzrosło o 99 B względem Sloebera.** Program jest praktycznie
 identyczny (−8 B), więc to nie kod, a **biblioteki**: w Sloeberze pochodziły
 z `C:\Users\witol\Documents\Arduino\libraries` (nieznane wersje), teraz są
 z indexu Arduino — `Bounce2 2.71` (3 obiekty `Bounce` po 24 B) i Adafruit
@@ -139,7 +141,7 @@ aplikacji):
 - `Program` → `.text + .data` w odniesieniu do **32 768 B** flasha,
 - `Data` → `.data + .bss + .noinit` w odniesieniu do **2 048 B** SRAM.
 
-Obecnie wolne **~3,8 kB** flasha. Gdyby kiedyś wkładać kość z bootloaderem
+Obecnie wolne **~3,5 kB** flasha. Gdyby kiedyś wkładać kość z bootloaderem
 Arduino, od 32 768 B trzeba odjąć 512 B (optiboot) lub 2 048 B (stary
 ATmegaBOOT); `avr-size` nadal liczyłby procent od 32 768 B, czyli
 **zawyżałby zapas** (86% zamiast ~92%).
@@ -169,7 +171,7 @@ zmianie wartości i max co `POWER_LCD_REFRESH_MS` (250 ms)** — rysowanie
 potrafią podać zawyżony rozmiar `Data` (w Sloeberze np. 637 B zamiast 629 B) —
 różnica to pozostałości po poprzedniej wersji w `build/`.
 
-Zapas na stos: ~1318 B (2048 − 730). Wcześniejsze restarty (przy 80.5%) były
+Zapas na stos: ~1287 B (2048 − 761). Wcześniejsze restarty (przy 80.5%) były
 najprawdopodobniej przepełnieniem stosu — po optymalizacji ten powód powinien
 zniknąć. Wzrost flash o ~1,3 kB w 2.0 WIP cd. to głównie napisy `DEBUG`
 (auto-check / auto-search). Histereza binów + hold TX to +410 B, własny
@@ -207,15 +209,22 @@ Biny `0..100` to biny częstotliwościowe, `101..111` to biny Band Data
 (`bin_band()` mapuje je wprost na pasmo). Wszystkie zapisy idą przez
 `EEPROM.update()` — zmiana wartości tylko przy różnicy.
 
-**Uwaga sprzętowa: Ls bit 7.** Na pozycji 7 przekaźnika Ls **nie ma cewki**
-— jest kawałek drutu (zwora), więc ten bit musi być zawsze 0:
-- `max_ls = 0x7F` dla 160/80/60 m (wcześniej 0xFF — algorytm przeszukiwał
-  martwe kombinacje, ~2× krótsze strojenie na dole),
-- maska `ls &= 0x7F` w `set_relays()` — stare wpisy z bitem 7 nie zamkną
-  tego przekaźnika (również gałąź `L_invert`: `~ls & 0x7F`),
-- `eeprom_bin_read()` i `eeprom_bin_write()` normalizują bit 7 do 0,
-- `compute_ls_nh()` (LCD) i `ls_to_nh()` w `tools/eep_dump.py` liczą
-  indukcyjność tylko z bitów 0..6 (już wcześniej).
+**Pełna obsada cewek (od 2026-11-16).** Wlutowana brakująca **L8 = 8,8 µH**
+(bit 7 Ls), więc wszystkie 8 bitów Ls są realne — koniec obejść z cd.2:
+- `IND_NH[8] = { 50, 100, 220, 450, 1000, 2200, 4400, 8800 }`, razem
+  **17,22 µH**; `compute_ls_nh()` (LCD) i `ls_to_nh()` w
+  `tools/eep_dump.py` sumują 8 bitów,
+- brak maski `0x7F` w `set_relays()` (również w gałęzi `L_invert`:
+  `~ls` bez maski) oraz w `eeprom_bin_read()`/`eeprom_bin_write()` —
+  bit 7 jest zapisywany i odczytywany normalnie,
+- `max_ls = 0xFF` na 160/80/60 m (wcześniej 0x7F **tylko** dlatego, że
+  bit 7 nie miał cewki). Na 40 m i wyżej `max_ls` nadal ≤ 0x7F — 8,8 µH
+  jest tam nieprzydatne, a skan zgrubny byłby ~2× dłuższy,
+- LCD: pole indukcyjności nadal ma 6 znaków. Do 9,99 µH dwie cyfry po
+  kropce („8.42uH"), od 10 µH jedna („17.2uH") — inaczej 17,22 µH dałoby
+  7 znaków i ostatnie „H" wypadłoby poza ekran.
+- stare wpisy EEPROM (z cd.2..cd.8) mają bit 7 = 0, więc są ważne bez
+  migracji; L8 włączy się dopiero po nowym strojeniu na 160/80/60 m.
 
 **Wybór banku przy wczytaniu** (`load_bin_bank()`):
 1. bank zapamiętany w RAM dla tego binu (ostatnio zaakceptowany przy TX),
@@ -322,8 +331,105 @@ nie trzymaj tam zrzutów z chipa. Zrzuty trzymaj w `dumps/` pod datą
 
 Skrypt sam wykrywa format (binarny / Intel HEX) i waliduje `last_bin`
 (dozwolony też bin Band Data `101+pasmo`) oraz to, czy `last_bank`
-wskazuje istniejący wpis. Wpisy ze starym bitem 7 w Ls są wypisane
-w sekcji `UWAGA`. Działa na `python3` z Ubuntu (sprawdzone: 3.14).
+wskazuje istniejący wpis. Działa na `python3` z Ubuntu (sprawdzone: 3.14).
+
+## Czas pełnego strojenia (2.0 WIP cd.12)
+
+Pełne strojenie to pipeline'y z `atu_tune.cpp`; każdy to skan zgrubny +
+square + 4 przeszukiwania prostokątne. Kolejność i bramki:
+
+1. **ory LsCp** — zawsze (to jest oryginał K6JCA),
+2. **ory CpLs** — tylko gdy etap 1 jest **w pobliżu optimum**: słabszy niż
+   `ATU_RL_DONE`, ale nie gorszy niż `ATU_RL_WARM_MIN` (600 = SWR 3).
+   W głębokim dołku druga topologia prawie nigdy nie wygrywa, a kosztuje
+   50–60 pomiarów,
+3. **2D LsCp** — gdy wynik nadal słabszy niż `ATU_RL_DONE` (bezpiecznik na
+   „false peak”; K6JCA radzi sobie z tym samymi prostokątami),
+4. **2D CpLs** — tylko gdy 2D LsCp nie osiągnął progu (ta sama zasada co
+   dla etapu 2).
+
+**`ATU_RL_DONE = 1400` = 14 dB = SWR 1,5.** Metryka `rl` to `rl_db * 100`,
+więc: 1000 = 10 dB (SWR 1,9), 1400 = SWR 1,5, 2500 = 25 dB (SWR 1,12).
+Do cd.9 flaga `done` w `atu_tune()` **nigdy nie była ustawiana**, więc etap 3
+chodził zawsze (dwa pełne skany 2D) — to była główna strata czasu.
+
+### Start „na ciepło” (P3a, cd.11)
+
+`atu_tune(p, start, hw)` — `start == NULL` = zimny start od 0,0 (oryginał).
+`ATU_500.ino` podaje jako `start` najlepszy zapisany bank binu (ten sam,
+który `try_stored_banks()` zmierzył przed decyzją o pełnym strojeniu;
+przy `force_tune_flag` nie ma banków → zimny start). Start jest brany
+**tylko** przez etap o zgodnym `config`:
+
+- zapisany punkt daje `rl >= ATU_RL_DONE` → koniec strojenia **po jednym
+  pomiarze** (tryb `trafiony`; w praktyce margines na różnicę pomiaru
+  22 ms vs mediana 5× w `measure_swr_for`),
+- `rl >= ATU_RL_WARM_MIN` (600 = 6 dB ≈ SWR 3) → optimum jest blisko:
+  square+rect startują z zapisanego punktu, **bez skanu zgrubnego**
+  (tryb `cieply`) — na 160/80/60 m to ~256 punktów mniej,
+- gorszy punkt → antena się zmieniła, pełny skan zgrubny jak w oryginale.
+
+Kompromis: przy trafieniu „na ciepło” strojenie może zatrzymać się na
+SWR ~1,45 tam, gdzie zimny skan znalazłby 1,1. Dlatego **długie
+przytrzymanie TUNE (wymuszenie pełnego strojenia) daje zimny start** —
+to jest droga ucieczki, gdy wynik na ciepło jest niezadowalający.
+
+### Log per etap (od cd.11)
+
+Pod `DEBUG`/`CZAS_STROJENIA`, przed linią „TUNE czas”. Realny przebieg
+(160 m, obciążenie zmienione między strojeniami, cd.11):
+
+```
+TUNE etap 1: LsCp ory rl=367, 97 pom.
+TUNE etap 2: CpLs ory rl=424, 57 pom.
+TUNE etap 3: LsCp 2D rl=2033, 144 pom.
+TUNE etap 4: CpLs 2D rl=441, 102 pom.
+TUNE czas: 10.5 s (10557 ms), 400 pomiarow, rl=2033, pelne, OK
+```
+
+Tryby: `ory` (pełny skan zgrubny), `cieply` (start z banku),
+`trafiony` (bank wystarczył — 1 pomiar), `2D` (fallback). Co z tego wynika:
+skan ory trafił w fałszywy szczyt (SWR 4,8 i 4,2), a **2D znalazł 2033
+(SWR 1,21)** — dlatego bezpiecznik zostaje. Etap 4 nie wniósł nic, stąd
+bramka w cd.12. Źródło danych to `atu_stage_count()`/`atu_stage_get()` —
+tablica **statyczna w `atu_tune.cpp`** (33 B SRAM), a nie pole
+w `atu_result_t`, bo powiększanie struktury zwracanej przez wartość
+kosztowało flash na kopie przy każdym `return`. `ATU_STAGE_MAX = 4`.
+
+**Koszt jednego punktu** (80 m, `DEBUG` on, I2C 100 kHz) to nie tylko
+`ATU_SETTLE_MS = 22` — razem ~41 ms: 22 ms delay + 3,5 ms ADC + ~5 ms log
+`set_relays` + ~3,5 ms log `power_ok` + ~6 ms odrys LCD w `power_ok()`.
+Dlatego:
+- `DEBUG_TUNE` (domyślnie OFF) włącza log per punkt; pod `DEBUG` zostają
+  tylko podsumowania (bin/bank/czas),
+- `power_ok()` **nie ma** już flagi `first` — bez tego rysował górną linię
+  LCD przy każdym punkcie strojenia,
+- druga porcja `sample_fwd_ref()` w `atu_measure()` idzie tylko gdy pierwsza
+  próbka miała `fwd < 50` (czyli gdy `power_ok()` czekał na moc).
+
+**Pomiar z cd.10 (160 m, bez P3a):** 423 pomiary, 11,1 s → **26,4 ms/punkt**
+(czyli po P1 zostaje praktycznie sam `ATU_SETTLE_MS`). Z tego ~256 punktów to
+skan zgrubny — od pełnej obsady cewek siatka na 160/80/60 m ma 16×16
+(`max_ls` 0x7F→0xFF), wcześniej 8×16.
+
+`ATU_SETTLE_MS = 22` to spadek po K6JCA (u niego 22 ms to był **okres pętli**
+ze strojeniem i debounce), ale w praktyce wystarcza (potwierdzone testami
+2026-11-16). **PA użytkownika nie ma ALC** — czas ustalania to wyłącznie
+przekaźniki, więc nie ma „ukrytego” składnika po stronie nadajnika.
+Przekaźniki RM85 z diodą gaszącą mają czasy działania/zwolnienia rzędu
+10–15 ms, więc 22 ms to zapas ~7–12 ms. Zmniejszenie czasu zwolnienia jest
+możliwe sprzętowo (dioda + dioda Zenera równolegle do cewki), ale wymaga
+testów i lutowania przy każdym przekaźniku — **niezrobione**; zejście
+`ATU_SETTLE_MS` do 10–12 ms (P2) wymaga testu porównawczego (3–5 strojeń na
+tym samym obciążeniu: `rl` + powtarzalność). W innych ścieżkach zostały inne
+wartości tego samego zjawiska — `delay(30)` w auto-load i `delay(50)` w
+`measure_swr_for()` (tam zapas jest większy, bo nie są to ścieżki pełnego
+strojenia).
+
+**Log podsumowania** (pod `DEBUG`/`CZAS_STROJENIA`): `TUNE czas: X.Y s (Z ms),
+N pomiarow, rl=M, pelne, OK` — `N` i `M` tylko po pełnym strojeniu (`M` w tej
+samej skali co `ATU_RL_DONE`). Pozostałe pomysły: P2 (22 ms → 10-12 ms,
+`Wire.setClock(400000)`) i P3b (grubszy krok zgrubny Ls na 160/80/60 m).
 
 ## Wgrywanie (tylko ISP — głównie AVRDUDESS w Windows)
 

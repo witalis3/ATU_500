@@ -139,6 +139,61 @@
  *   	  "TUNE czas: X.Y s (Z ms), bank z EEPROM" albo
  *   	  "... , pelne, OK / NO_MATCH / ABORTED / POWER_TOO_HIGH"
  *   	  pod DEBUG lub CZAS_STROJENIA
+ *   2.0 WIP cd.9 (2026-11-16)
+ *   	- pełna obsada cewek: wlutowana brakująca L8 = 8,8 uH (bit 7 Ls).
+ *   	  IND_NH[8] = {..., 8800}, compute_ls_nh() sumuje 8 bitów,
+ *   	  z set_relays() i z EEPROM zniknęła maska 0x7F — bit 7 jest
+ *   	  teraz normalnie zapisywany i odczytywany
+ *   	- max_ls = 0xFF na 160/80/60 m (0x7F było tam tylko dlatego,
+ *   	  że bit 7 nie miał cewki); 40 m i wyżej bez zmian — 8,8 uH
+ *   	  jest tam nieprzydatne, a tylko wydłużałoby skan zgrubny
+ *   	- LCD: indukcyjność od 10 uH drukowana jako "17.2uH" — jedna
+ *   	  cyfra po kropce, żeby pole nadal miało 6 znaków (kolumny 10..15)
+ *   2.0 WIP cd.10 (2026-11-16)
+ *   	- optymalizacja czasu pełnego strojenia (wynik bez zmian):
+ *   	  fallback 2D w atu_tune() tylko gdy wynik jest słabszy niż
+ *   	  SWR 1,5 (ATU_RL_DONE = 1400 = 14 dB). Wcześniej flaga `done`
+ *   	  nigdy nie była ustawiana, więc skan 2D chodził ZAWSZE i to
+ *   	  w obu konfiguracjach — główna strata czasu pełnego strojenia
+ *   	- ta sama bramka obejmuje drugą konfigurację (ory CpLs);
+ *   	  usunięte martwe ATU_RL_SKIP_2D / ATU_RL_SKIP_SECOND /
+ *   	  ATU_RL_GOOD i błędne komentarze progów (metryka to rl_db*100)
+ *   	- power_ok(): usunięta lokalna flaga `first`, która wymuszała
+ *   	  rysowanie górnej linii LCD przy KAŻDYM punkcie strojenia
+ *   	  (~6 ms po I2C 100 kHz); throttling działa teraz naprawdę
+ *   	- log per punkt (set_relays, power_ok) wydzielony do DEBUG_TUNE
+ *   	  (domyślnie OFF) — to ~8 ms na punkt; pod DEBUG zostają
+ *   	  tylko podsumowania
+ *   	- atu_measure(): druga porcja sample_fwd_ref() tylko gdy pierwsza
+ *   	  próbka miała fwd < 50 (power_ok czekał na moc); wcześniej
+ *   	  32 analogRead na punkt szły zawsze
+ *   	- "TUNE czas" podaje też liczbę pomiarów i rl zwycięzcy
+ *   2.0 WIP cd.11 (2026-11-16)
+ *   	- P3a: start "na ciepło" — pełne strojenie zaczyna od najlepszego
+ *   	  zapisanego banku binu (try_stored_banks), a nie od 0,0. Jeden
+ *   	  pomiar zamiast skanu zgrubnego; jeśli zapisany punkt daje już
+ *   	  SWR <= 1,5, strojenie kończy się po tym jednym pomiarze, a gdy
+ *   	  jest lepszy niż SWR 3 (ATU_RL_WARM_MIN), square+rect dociągają
+ *   	  wynik bez 256-punktowej siatki zgrubnej
+ *   	- atu_tune(p, start, hw): nowy parametr start (NULL = zimny start
+ *   	  jak w oryginale K6JCA); start brany jest tylko dla etapu
+ *   	  o zgodnej konfiguracji LsCp/CpLs
+ *   	- log per etap: "TUNE etap N: LsCp ory/cieply/trafiony/2D rl=X,
+ *   	  Y pom." — widać, ile kosztuje skan zgrubny, a ile square+rect
+ *   	- atu_stage_count()/atu_stage_get(): przebieg strojenia w
+ *   	  statycznej tablicy w atu_tune.cpp (33 B SRAM) — tylko do logu,
+ *   	  algorytm tego nie czyta; nie w atu_result_t, bo powiększanie
+ *   	  struktury zwracanej przez wartość kosztowało flash
+ *   2.0 WIP cd.12 (2026-11-16)
+ *   	- bramki etapów 2 i 4 na podstawie pomiaru z cd.11 (160 m:
+ *   	  400 pomiarów, 10,5 s; ory 367/424, zwycięzca 2D LsCp 2033):
+ *   	- etap 2 (ory CpLs) tylko gdy etap 1 >= ATU_RL_WARM_MIN (600) —
+ *   	  w głębokim dołku druga topologia prawie nigdy nie wygrywa,
+ *   	  a kosztowała 57 pomiarów (~1,5 s)
+ *   	- etap 4 (2D CpLs) tylko gdy 2D LsCp < ATU_RL_DONE — ta sama
+ *   	  zasada co dla etapu 2; kosztował 102 pomiary (~2,7 s) i dał
+ *   	  rl=441 przy 2033 z 2D LsCp
+ *   	- razem w tym przebiegu ~4 s mniej, zwycięzca bez zmian
  */
 
 /* Arduino.h MUSI być przed stałymi poniżej: bez niego uint16_t nie jest
@@ -148,6 +203,11 @@
 
 #define DEBUG
 #define CZAS_STROJENIA
+/* Per-punktowy log strojenia (set_relays, power_ok). Włączany osobno, bo
+ * przy pełnym strojeniu to kilka kB na sekundę po Serial 115200 — każde
+ * wywołanie set_relays/power_ok to ~8 ms, czyli ~20% czasu pomiaru.
+ * Pod samym DEBUG zostają tylko podsumowania (bin, bank, czas, wynik). */
+/* #define DEBUG_TUNE */
 /* Próg akceptacji SWR przy automatycznym wyborze banku. Jeśli żaden
  * zapisany bank nie daje SWR <= tej wartości, uruchamiane jest pełne
  * strojenie. 1.5 = ~14 dB RL. */
@@ -157,7 +217,9 @@
 /* Pojemności i indukcyjności poszczególnych przekaźników.
  * PROGMEM: dane stałe trzymamy w Flash, nie w RAM (oszczędność 30 B). */
 static const uint16_t CAP_PF[8] PROGMEM = { 10, 22, 44, 94, 200, 440, 940, 1820 };
-static const uint16_t IND_NH[7] PROGMEM = { 50, 100, 220, 450, 1000, 2200, 4400 };
+/* Pełna obsada cewek (Ind1..Ind8): L8 = 8,8 uH wlutowana 2026-11-16.
+ * Razem 17,22 uH. */
+static const uint16_t IND_NH[8] PROGMEM = { 50, 100, 220, 450, 1000, 2200, 4400, 8800 };
 /* Progi mocy na linii (W) podczas strojenia.
  * Poniżej MIN — ATU czeka, wyświetla "Zwieksz moc" (druga linia LCD).
  * Powyżej MAX — ATU czeka, wyświetla "Zmniejsz moc" (druga linia LCD),
@@ -174,7 +236,7 @@ static const uint16_t IND_NH[7] PROGMEM = { 50, 100, 220, 450, 1000, 2200, 4400 
 /* Wersja firmware i data wersji — pokazywane na LCD przy starcie:
  * górna linia = FW_VERSION, dolna = FW_DATE. Utrzymywać zgodnie
  * z ostatnim wpisem w "Historii zmian" na górze tego pliku. */
-#define FW_VERSION  "2.0 WIP cd.8"
+#define FW_VERSION  "2.0 WIP cd.12"
 #define FW_DATE     "2026-11-16"
 /* Pomiar częstotliwości — Timer1 liczy impulsy T1 (D5) za dzielnikiem /8,
  * bramę odmierza Timer2 (przerwanie przepełnienia). Kalibracja z testów:
@@ -576,9 +638,7 @@ static int8_t last_band_freq_bin[BAND_BINS_N];
 /* ---------------------- Zmienne globalne ------------------------------- */
 
 byte pk_pwr_cnt, p_cnt, Auto;
-static byte ind = 0, cap = 0, SW = 0xFF, step_cap = 0, step_ind = 0;
-static byte L_mult = 4, C_mult = 4;
-static int min_for_start = 0x05, max_for_start = 0x00;
+static byte ind = 0, cap = 0, SW = 0xFF;
 int forward, forward_max, PWR, SWR, P_max;
 unsigned long czas_22ms, czas_250ms;
 bool t22ms_flag, t250ms_flag, tune_flag;
@@ -725,19 +785,18 @@ uint16_t readADC_Filtered(uint8_t pin) {
  * ========================================================================= */
 
 bool set_relays(uint8_t ls, uint8_t cp, uint8_t config) {
-	/* Bit 7 Ls to przekaźnik bez cewki (drut) — nie ma tam indukcyjności,
-	 * więc nigdy go nie załączamy. Maska chroni też stare wpisy EEPROM. */
-	ls &= 0x7F;
+	/* Pełna obsada cewek: wszystkie 8 bitów Ls są realne (bit 7 = L8 =
+	 * 8,8 uH), więc żadnej maski tu nie ma. */
 	set_sw(config);
 	if (L_invert == 0) {
 		mcp_l.writeGPIO(ls);
 		mcp_c.writeGPIO(cp);
 	} else {
-		mcp_l.writeGPIO((uint8_t) (~ls & 0x7F));
+		mcp_l.writeGPIO((uint8_t) ~ls);
 		mcp_c.writeGPIO((uint8_t) ~cp);
 	}
 
-#ifdef DEBUG
+#if defined(DEBUG) && defined(DEBUG_TUNE)
 	static uint8_t last_ls = 0xFF, last_cp = 0xFF;
 	if (ls != last_ls || cp != last_cp) {
 		last_ls = ls;
@@ -825,7 +884,6 @@ bool power_ok(void) {
 	/* Ostatnio narysowany komunikat dolnej linii: -1 = brak,
 	 * 0 = "Zwieksz moc", 1 = "Zmniejsz moc". */
 	static int8_t shown_msg = -1;
-	bool first = true;	/* pierwsza iteracja rysuje zawsze (po show_pwr) */
 
 	while (1) {
 		if (abort_requested())
@@ -835,7 +893,7 @@ bool power_ok(void) {
 		float v_fwd_line = v_fwd_det * K_DIVIDER * K_MULT;
 		float p = (v_fwd_line * v_fwd_line) / 100.0f;
 
-#ifdef DEBUG
+#if defined(DEBUG) && defined(DEBUG_TUNE)
 		Serial.print(F("power_ok: fwd="));
 		Serial.print(adc_fwd);
 		Serial.print(F(" p="));
@@ -848,10 +906,14 @@ bool power_ok(void) {
 
 		/* Moc na górnej linii (tak jak show_pwr), a komunikat o zakresie
 		 * mocy na dolnej — operator widzi bieżącą moc. Rysujemy tylko
-		 * przy zmianie wartości i max co POWER_LCD_REFRESH_MS. */
+		 * przy zmianie wartości i max co POWER_LCD_REFRESH_MS. Nie ma
+		 * tu "pierwszej iteracji": power_ok() jest wołane przy KAŻDYM
+		 * punkcie strojenia, więc bezwarunkowy rysunek kosztował ~6 ms
+		 * (17 znaków po I2C 100 kHz) na każdy pomiar. Pierwszy rysunek
+		 * wymusza sam warunek p10 != shown_p10 (start: 0xFFFF). */
 		uint16_t p10 = (uint16_t) (p * 10.0f + 0.5f);
-		if (first || (p10 != shown_p10
-				&& (millis() - pwr_drawn_ms) >= POWER_LCD_REFRESH_MS)) {
+		if (p10 != shown_p10
+				&& (millis() - pwr_drawn_ms) >= POWER_LCD_REFRESH_MS) {
 			lcd.setCursor(0, 0);
 			lcd.print(F("PWR="));
 			print_power_w(p);
@@ -885,7 +947,7 @@ bool power_ok(void) {
 		/* Moc poza zakresem — komunikat w drugiej linii (tylko przy
 		 * zmianie, żeby nie mrugał co 50 ms). */
 		int8_t msg = (p < ATU_TUNE_POWER_MIN_W) ? 0 : 1;
-		if (first || msg != shown_msg) {
+		if (msg != shown_msg) {
 			lcd.setCursor(0, 1);
 			if (msg == 0)
 				lcd.print(F("Zwieksz moc     "));
@@ -894,7 +956,6 @@ bool power_ok(void) {
 			shown_msg = msg;
 		}
 
-		first = false;
 		warning_shown = true;
 
 		delay(50);
@@ -920,7 +981,7 @@ void hw_init(void) {
 static bool measure_swr_for(uint8_t ls, uint8_t cp, uint8_t cfg,
 		float *swr_out, bool require_power) {
 	set_relays(ls, cp, cfg);
-	delay(50); /* było 50 — ALC w PA potrzebuje czasu */
+	delay(50); /* ustalenie przekaźników + zapas (PA nie ma ALC) */
 
 	float samples[5];
 	for (int i = 0; i < 5; i++) {
@@ -1743,6 +1804,13 @@ if (t22ms_flag) {
         int  used_bank = -1;
 
         atu_point_t stored;
+        /* Start "na ciepło" (P3a): najlepszy zapisany bank tego binu.
+         * Pełne strojenie zacznie od niego zamiast od 0,0 — oszczędza
+         * cały skan zgrubny, jeśli config się zgadza (patrz atu_tune).
+         * Przy wymuszonym strojeniu (force_tune_flag) banków nie ma,
+         * więc zostaje zimny start. */
+        atu_point_t warm_pt;
+        bool have_warm = false;
         bool from_bank = false;
         bank_search_t fs, bs;
         memset(&fs, 0, sizeof(fs));
@@ -1758,27 +1826,37 @@ if (t22ms_flag) {
          * gałęzi) do ustawienia przekaźników. Domyślnie szybka ścieżka
          * banku z EEPROM, pełne strojenie nadpisuje status niżej. */
         unsigned long tune_start_ms = millis();
+        uint32_t tune_pomiary = 0;   /* licznik pomiarów pełnego strojenia */
+        uint16_t tune_rl = 0;        /* metryka RL zwycięzcy (rl_db*100) */
         const __FlashStringHelper *tune_status = F("bank z EEPROM");
 #endif
 
         /* 1) bin częstotliwościowy */
         if (!force_tune_flag && freq_bin >= 0) {
             float stored_swr = 99.9f;
-            if (try_stored_banks(freq_bin, &stored, &stored_swr, &fs, true)
-                && stored_swr <= ATU_BANK_ACCEPT_SWR) {
-                from_bank = true;
-                used_bin  = freq_bin;
-                used_bank = fs.best_bank;
+            if (try_stored_banks(freq_bin, &stored, &stored_swr, &fs, true)) {
+                /* Kandydat do warm startu — zapisać, zanim band bin
+                 * nadpisze `stored` swoim najlepszym bankiem. */
+                warm_pt   = stored;
+                have_warm = true;
+                if (stored_swr <= ATU_BANK_ACCEPT_SWR) {
+                    from_bank = true;
+                    used_bin  = freq_bin;
+                    used_bank = fs.best_bank;
+                }
             }
         }
         /* 2) fallback: band bin */
         if (!from_bank && !force_tune_flag && band_bin >= 0) {
             float stored_swr = 99.9f;
-            if (try_stored_banks(band_bin, &stored, &stored_swr, &bs, true)
-                && stored_swr <= ATU_BANK_ACCEPT_SWR) {
-                from_bank = true;
-                used_bin  = band_bin;
-                used_bank = bs.best_bank;
+            if (try_stored_banks(band_bin, &stored, &stored_swr, &bs, true)) {
+                warm_pt   = stored;
+                have_warm = true;
+                if (stored_swr <= ATU_BANK_ACCEPT_SWR) {
+                    from_bank = true;
+                    used_bin  = band_bin;
+                    used_bank = bs.best_bank;
+                }
             }
         }
 
@@ -1828,7 +1906,46 @@ if (t22ms_flag) {
             cap = 0;
             set_relays(0, 0, CONFIG_LSCP);
 
-            atu_result_t tres = atu_tune(&atu_band_params, &hw);
+            atu_result_t tres = atu_tune(&atu_band_params,
+                                         have_warm ? &warm_pt : NULL, &hw);
+
+#if defined(DEBUG) || defined(CZAS_STROJENIA)
+            /* Liczba pomiarów = koszt pełnego strojenia; rl w tej samej
+             * skali co próg ATU_RL_DONE (1400 = SWR 1,5). */
+            tune_pomiary = tres.measurements;
+            tune_rl      = tres.best.rl;
+
+            /* Przebieg etapów — który etap ile kosztował (atu_stage_get()
+             * zwraca NULL po ostatnim). */
+            for (uint8_t i = 0; i < atu_stage_count(); i++) {
+                const atu_stage_t *st = atu_stage_get(i);
+                if (!st)
+                    break;
+                Serial.print(F("TUNE etap "));
+                Serial.print(i + 1);
+                Serial.print(F(": "));
+                Serial.print(st->cfg == CONFIG_LSCP ? F("LsCp") : F("CpLs"));
+                switch (st->mode) {
+                case ATU_STAGE_WARM:
+                    Serial.print(F(" cieply"));
+                    break;
+                case ATU_STAGE_HIT:
+                    Serial.print(F(" trafiony"));
+                    break;
+                case ATU_STAGE_2D:
+                    Serial.print(F(" 2D"));
+                    break;
+                default:
+                    Serial.print(F(" ory"));
+                    break;
+                }
+                Serial.print(F(" rl="));
+                Serial.print(st->rl);
+                Serial.print(F(", "));
+                Serial.print(st->pomiary);
+                Serial.println(F(" pom."));
+            }
+#endif
 
 #if defined(DEBUG) || defined(CZAS_STROJENIA)
             /* Status do wspólnej linii "TUNE czas" na końcu strojenia. */
@@ -1881,7 +1998,16 @@ if (t22ms_flag) {
         Serial.print((tune_ms % 1000) / 100);
         Serial.print(F(" s ("));
         Serial.print(tune_ms);
-        Serial.print(F(" ms), "));
+        Serial.print(F(" ms)"));
+        /* Pomiary i rl tylko po pełnym strojeniu — dla banku z EEPROM
+         * tune_pomiary zostaje 0 (pomiar banków nie liczy się tutaj). */
+        if (tune_pomiary > 0) {
+            Serial.print(F(", "));
+            Serial.print(tune_pomiary);
+            Serial.print(F(" pomiarow, rl="));
+            Serial.print(tune_rl);
+        }
+        Serial.print(F(", "));
         Serial.println(tune_status);
 #endif
 
@@ -2052,10 +2178,10 @@ for (uint8_t i = 0; i < 8; i++) {
 return total;
 }
 
-/* Sumuj indukcyjność z aktualnie załączonych bitów (Ind1..Ind7). */
+/* Sumuj indukcyjność z aktualnie załączonych bitów (Ind1..Ind8). */
 static uint16_t compute_ls_nh(uint8_t bits) {
 uint16_t total = 0;
-for (uint8_t i = 0; i < 7; i++) {
+for (uint8_t i = 0; i < 8; i++) {
 	if (bits & (1u << i))
 		total += pgm_read_word(&IND_NH[i]);
 }
@@ -2093,19 +2219,26 @@ buf[n] = '\0';
 lcd.print(buf);
 }
 
-/* Wypisz indukcyjność jako 6-znakowe pole: "8.42uH", "0.05uH". */
+/* Wypisz indukcyjność jako 6-znakowe pole w kolumnach 10..15:
+ *   "8.42uH" (do 9,99 uH — dwie cyfry po kropce)
+ *   "17.2uH" (od 10 uH — pełna obsada cewek daje do 17,22 uH,
+ *             więc tylko jedna cyfra po kropce, żeby zmieścić "uH") */
 static void print_ls_uh(uint16_t nh) {
 uint16_t whole = nh / 1000;
-uint16_t frac = (nh % 1000) / 10; /* dwie cyfry po przecinku */
-char buf[10];
+char buf[8];
 uint8_t n = 0;
 if (whole >= 10) {
 	buf[n++] = '0' + (whole / 10);
+	buf[n++] = '0' + (whole % 10);
+	buf[n++] = '.';
+	buf[n++] = '0' + ((nh % 1000) / 100);
+} else {
+	buf[n++] = '0' + (whole % 10);
+	buf[n++] = '.';
+	uint16_t frac = (nh % 1000) / 10; /* dwie cyfry po przecinku */
+	buf[n++] = '0' + (frac / 10);
+	buf[n++] = '0' + (frac % 10);
 }
-buf[n++] = '0' + (whole % 10);
-buf[n++] = '.';
-buf[n++] = '0' + (frac / 10);
-buf[n++] = '0' + (frac % 10);
 buf[n++] = 'u';
 buf[n++] = 'H';
 buf[n] = '\0';
@@ -2360,8 +2493,11 @@ case BAND_160:
 case BAND_80:
 case BAND_60:
 	atu_band_params.max_cp = 0xff;
-	/* 0x7F, nie 0xFF: bit 7 Ls to przekaźnik bez cewki (drut). */
-	atu_band_params.max_ls = 0x7f;
+	/* 0xFF: pełna obsada cewek — bit 7 (L8 = 8,8 uH) jest realny
+	 * od 2026-11-16 i na dole bywa potrzebny przy wysokich
+	 * impedancjach. Na wyższych pasmach bit 7 zostaje poza zakresem
+	 * (8,8 uH to tam już zbyt dużo i tylko wydłużałoby skan). */
+	atu_band_params.max_ls = 0xff;
 	atu_band_params.min_step = 0x02;
 	break;
 case BAND_40:

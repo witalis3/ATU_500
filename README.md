@@ -55,8 +55,8 @@ zarezerwowany dla Sloebera i `build.sh` go nie dotyka. Szczegóły: `AGENTS.md`
 ## Pamięć — jak czytać `avr-size`
 
 ```
-Program:   28430 bytes (86.8% Full)
-Data:        724 bytes (35.4% Full)
+Program:   29282 bytes (89.4% Full)
+Data:        761 bytes (37.2% Full)
 ```
 
 Procenty liczone są **do całej pamięci mikrokontrolera**, a nie do obszaru
@@ -69,12 +69,12 @@ pozostałego po bootloaderze:
 
 **Ten projekt nie używa bootloadera** (wgrywanie ISP przez programator
 Pololu / STK500v2), więc do dyspozycji jest całe 32 kB: obecnie wolne
-**~4,3 kB** flasha. Gdyby ktoś wgrywał przez bootloader Arduino, od 32 768 B
+**~3,5 kB** flasha. Gdyby ktoś wgrywał przez bootloader Arduino, od 32 768 B
 trzeba odjąć jego rozmiar (optiboot 512 B, stary ATmegaBOOT 2 048 B) — wtedy
 `avr-size` podałby zbyt optymistyczny procent (86% zamiast ~92%).
 
-Krytyczny jest **SRAM**, nie flash: przy 724 B zajętych na stos zostaje
-~1 324 B. Przekroczenie 75% (1 536 B) = natychmiastowa optymalizacja
+Krytyczny jest **SRAM**, nie flash: przy 761 B zajętych na stos zostaje
+~1 287 B. Przekroczenie 75% (1 536 B) = natychmiastowa optymalizacja
 (szczegóły i sposoby oszczędzania w `AGENTS.md`).
 
 Ekran startowy pokazuje wersję (górna linia) i datę wersji (dolna linia) —
