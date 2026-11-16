@@ -4,7 +4,7 @@
 # Uzycie:
 #   ./build.sh                 # kompilacja przyrostowa + hex/eep + rozmiar
 #   ./build.sh --clean         # pelny rebuild od zera (usuwa build/)
-#   ./build.sh --upload        # kompilacja + wgranie ISP (Pololu, STK500v2)
+#   ./build.sh --upload        # (opcjonalnie) kompilacja + wgranie ISP z WSL
 #   ./build.sh --upload -p /dev/ttyACM0
 #
 # Artefakty ida do build/ — Release/ zostaje dla Sloebera (Windows, przez U:).
@@ -12,18 +12,18 @@
 # Toolchain: arduino-cli + rdzen arduino:avr@1.8.6 (avr-gcc 7.3.0-atmel3.6.1,
 # ten sam, ktorego uzywal Sloeber — dzieki temu rozmiary sa porownywalne).
 #
-# Wgrywanie WYLACZNIE przez ISP: w kosci nie ma bootloadera (ATmega328P
-# wlutowana w PCB, bez modulu Nano i bez CH340), wiec -c arduino nie zadziala.
+# WGRYWANIE — glowna droga to AVRDUDESS w Windows: plik build/ATU_500.hex,
+# MCU ATmega328P, programator STK500/STK500v2 na COM Programming Port Pololu,
+# "Disable flash erase" WYLACZONE. --upload to wariant OPCJONALNY — tylko gdy
+# programator jest przypiety do WSL (usbipd-win + regula udev, patrz nizej).
+#
+# W kosci nie ma bootloadera (ATmega328P wlutowana w PCB, bez modulu Nano
+# i bez CH340), wiec wgrywanie WYLACZNIE przez ISP — -c arduino nie zadziala.
 # Nie uzywamy -D: przy ISP chip erase jest konieczny; EEPROM chroni EESAVE
 # (hfuse 0xD6), wiec zapisane strojenia ATU przezywaja wgranie.
-#
-# Programator Pololu w WSL: USB trzeba przypiac przez usbipd-win (Windows):
-#   usbipd list
-#   usbipd bind --busid X-Y
-#   usbipd attach --wsl --busid X-Y     # X-Y = Programming Port
-# Po przypieciu: regula udev tools/99-atu500-pololu.rules daje stala nazwe
-# /dev/atu-isp (Programming) i /dev/atu-ttl (UART plytki) + MODE=0666.
-# Bez tej reguly skrypt szuka /dev/ttyACM* i bierze najnizszy numer interfejsu.
+# Gdy Pololu jest w WSL: regula udev tools/99-atu500-pololu.rules daje stale
+# nazwy /dev/atu-isp i /dev/atu-ttl + MODE=0666; bez niej skrypt szuka
+# /dev/ttyACM* i bierze najnizszy numer interfejsu.
 
 set -euo pipefail
 
@@ -138,6 +138,8 @@ if [ "$UPLOAD" = "1" ]; then
 
 	if [ -z "$PORT" ]; then
 		echo "Nie znaleziono programatora (/dev/ttyACM*)." >&2
+		echo "Glowna droga wgrywania to AVRDUDESS w Windows (build/ATU_500.hex);" >&2
+		echo "--upload to wariant awaryjny, gdy Pololu jest przypiety do WSL." >&2
 		echo "W WSL przypnij port z Windows (PowerShell jako Administrator):" >&2
 		echo "  usbipd list                                  # BUSID programatora" >&2
 		echo "  usbipd bind --busid 6-4                      # raz, wymaga admina" >&2
@@ -147,7 +149,7 @@ if [ "$UPLOAD" = "1" ]; then
 	fi
 
 	echo
-	echo "Wgrywanie na $PORT (ISP, Pololu/STK500v2, bez -D) ..."
+	echo "Wgrywanie na $PORT (ISP, Pololu/STK500v2, wariant awaryjny, bez -D) ..."
 	# Regula udev (MODE=0666) zalatwia to na stale; grupa dialout tylko jako
 	# alternatywa, bo sesja agenta startuje przed usermod i jej nie ma.
 	if [ ! -w "$PORT" ]; then

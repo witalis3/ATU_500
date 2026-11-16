@@ -22,7 +22,7 @@ bez bootloadera). Inspirowana ATU-100 N7DDC oraz algorytmem strojenia K6JCA.
 | `atu_tune.cpp/.h` | Algorytm strojenia, niezależny od Arduino (`atu_hw_t`) |
 | `atu_eeprom.cpp/.h` | Banki i biny w EEPROM |
 | `AGENTS.md` | Kontekst projektu dla asystenta AI (OpenCode) |
-| `build.sh` | Kompilacja / czyszczenie / wgrywanie z terminala (Linux/WSL) |
+| `build.sh` | Kompilacja / czyszczenie / (opcjonalnie) wgrywanie z terminala (Linux/WSL) |
 | `tools/eep_dump.py` | Analiza zrzutu EEPROM → raport banków, `last_bin`, `last_bank` |
 | `dumps/` | Zrzuty EEPROM/flasha z chipa i raporty |
 
@@ -40,7 +40,7 @@ arduino-cli lib install "LiquidCrystal I2C" Bounce2 "Adafruit MCP23017 Arduino L
 # build
 ./build.sh                 # przyrostowy + HEX/EEP + rozmiar
 ./build.sh --clean         # pełny rebuild od zera
-./build.sh --upload        # build + wgranie ISP (auto-detekcja portu Pololu)
+./build.sh --upload        # opcjonalnie: wgranie ISP z WSL (Pololu przypięty do WSL)
 ```
 
 Po buildzie skrypt wypisuje zajętość pamięci (szczegóły niżej).
@@ -82,50 +82,43 @@ Ekran startowy pokazuje wersję (górna linia) i datę wersji (dolna linia) —
 
 ## Wgrywanie
 
-**W kości nie ma bootloadera** — wgrywanie wyłącznie **ISP** przez programator
-Pololu USB AVR Programmer v2.1 (*Programming Port*, `-c stk500v2`).
+**W kości nie ma bootloadera** — wgrywanie wyłącznie **ISP** (programator
+Pololu USB AVR Programmer v2.1, STK500v2). Programator jest wspólny z innymi
+urządzeniami, a jego porty w Ubuntu są wyłączone, dlatego **na co dzień
+wgrywamy z Windows przez AVRDUDESS**:
 
-```bash
-./build.sh --upload                 # auto-detekcja /dev/atu-isp (udev) lub /dev/ttyACM*
-./build.sh --upload -p /dev/atu-isp
-```
+1. `./build.sh` w WSL → `build/ATU_500.hex`.
+2. AVRDUDESS: **MCU** `ATmega328P`, **programmer** `STK500`/`STK500v2`
+   (`-c stk500v2`) na porcie COM **Programming Port** Pololu, **Flash** =
+   `build/ATU_500.hex` (Intel HEX) → *Write*.
+3. **„Disable flash erase” WYŁĄCZONE** — przy ISP flash programuje się tylko
+   z 1→0, więc bez *chip erase* strony wymagające 0→1 zostają stare i kończy
+   się to błędem `flash verification mismatch`.
+4. EEPROM: w AVRDUDESS pamięć **EEPROM** → *Read*/*Write* (zrzuty do `dumps/`).
 
-W WSL programator trzeba najpierw przypiąć z Windows (`usbipd-win`):
+EEPROM przeżywa wgranie flasha, bo chroni go sprzętowo `EESAVE`
+(`hfuse = 0xD6`, EESAVE = 0); `lfuse = 0xFF`, `hfuse = 0xD6`, `efuse = 0xFD`,
+`lock = 0x3F` (brak blokady odczytu/zapisu).
 
-```powershell
-usbipd list
-usbipd bind --busid 6-4             # raz na port fizyczny, PowerShell jako admin
-usbipd attach --wsl --busid 6-4     # Programming Port
-```
-
-Stałe nazwy i uprawnienia daje reguła udev (instalacja raz, `sudo`):
-
-```bash
-sudo cp tools/99-atu500-pololu.rules /etc/udev/rules.d/
-sudo udevadm control --reload-rules
-sudo udevadm trigger --action=add --subsystem-match=tty
-ls -l /dev/atu-isp /dev/atu-ttl     # MODE=0666 — bez grupy dialout i bez chmod
-```
-
-`trigger` odświeża już podłączony programator; `usbipd detach/attach`
-potrzebny dopiero po restarcie WSL.
-
-**Bez `-D`** — przy ISP wymagany jest *chip erase* (flash programuje się tylko
-z 1→0). EEPROM chroni sprzętowo `EESAVE` (hfuse `0xD6`), więc zapisane
-strojenia przeżywają wgranie. Ręcznie:
-
-```bash
-avrdude -C ~/.arduino15/packages/arduino/tools/avrdude/6.3.0-arduino17/etc/avrdude.conf \
-  -p atmega328p -c stk500v2 -P /dev/atu-isp -b 115200 \
-  -U flash:w:build/ATU_500.hex:i
-```
+**Wariant awaryjny:** `./build.sh --upload` działa, gdy programator jest
+przypięty do WSL (`usbipd attach --wsl` + reguła udev
+`tools/99-atu500-pololu.rules` daje stałe `/dev/atu-isp`). Bez tego nie ma
+`/dev/ttyACM*` i skrypt kończy się komunikatem o `usbipd`.
 
 ## Podgląd EEPROM
+
+Zrzut robi AVRDUDESS (Windows): pamięć **EEPROM** → *Read*, format Intel HEX →
+`dumps/eeprom_YYYY-MM-DD.eep`. Analiza:
+
+```bash
+python3 tools/eep_dump.py dumps/eeprom_2026-11-15.eep -o dumps/raport.txt
+```
+
+To samo z WSL — tylko w wariancie awaryjnym (Pololu przypięty do WSL):
 
 ```bash
 avrdude -c stk500v2 -p atmega328p -P /dev/atu-isp -b 115200 \
   -U eeprom:r:dumps/eeprom_2026-11-15.eep:i
-python3 tools/eep_dump.py dumps/eeprom_2026-11-15.eep -o dumps/raport.txt
 ```
 
 ## Historia wersji

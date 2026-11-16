@@ -14,8 +14,10 @@ którego używał Sloeber, więc rozmiary `avr-size` są porównywalne z histori
 - **Procesor:** ATmega328P, 16 MHz, 5 V — na PCB, bez modułu Nano
 - **Bootloader:** **brak** — programowanie **wyłącznie ISP**; nie ma portu
   serial/CH340 do wgrywania przez bootloader
-- **Programator:** Pololu USB AVR Programmer v2.1 — **Programming Port**;
-  w WSL jako `/dev/atu-isp` (reguła udev), po `usbipd attach` z Windows
+- **Programator:** Pololu USB AVR Programmer v2.1 (STK500v2) — wspólny z innymi
+  urządzeniami; **wgrywanie z Windows przez AVRDUDESS**, na porcie COM
+  **Programming Port**. Porty Pololu w Ubuntu są wyłączone, więc
+  `/dev/atu-isp` (udev + `usbipd`) to tylko **wariant awaryjny**
   (patrz sekcja o wgrywaniu)
 - **Środowisko:** WSL2 Ubuntu 26.04, projekt na ext4 (`~/projekty/ATU_500`),
   `arduino-cli` 1.6.0 w `~/.local/bin`, rdzeń w `~/.arduino15`,
@@ -37,7 +39,7 @@ przy SWR ≥ 3.0 (patrz `git log` i nagłówek `ATU_500.ino`, wpis `2.0 WIP cd.`
 | `atu_eeprom.cpp/.h` | Zapis/odczyt ustawień i banków w EEPROM |
 | `build/` | Katalog budowania `arduino-cli` (obiekty, `.elf`, `.hex`, `.eep`) — **nie commitowany** |
 | `Release/` | Katalog budowania **Sloebera** (Windows, przez `U:`); nieużywany przez `build.sh` — nie commitowany |
-| `build.sh` | Build / `--clean` / `--upload` (ISP przez Pololu) z terminala — odtwarza HEX/EEP, podaje `avr-size` |
+| `build.sh` | Build / `--clean` / opcjonalny `--upload` (ISP z WSL — wariant awaryjny; na co dzień AVRDUDESS w Windows) — odtwarza HEX/EEP, podaje `avr-size` |
 | `tools/eep_dump.py` | Analiza zrzutu EEPROM (binarny lub Intel HEX) → raport: banki = sloty anten, `last_bin`, `last_bank`, `bootcount`, walidacja |
 | `dumps/` | Zrzuty EEPROM/flasha z chipa (`eeprom_YYYY-MM-DD.*`, raporty `eep_dump.py`) — **poza katalogiem build**, bo `--clean` je kasuje; katalog nie jest commitowany |
 
@@ -83,9 +85,12 @@ Używaj gotowego skryptu:
 ```bash
 ./build.sh                 # build przyrostowy + HEX/EEP + rozmiar
 ./build.sh --clean         # pełny rebuild od zera (rm -rf build)
-./build.sh --upload        # build + wgranie ISP (auto-detekcja Programming Port Pololu)
+./build.sh --upload        # opcjonalnie: build + wgranie ISP z WSL (Pololu przypięty)
 ./build.sh --upload -p /dev/atu-isp
 ```
+
+Na co dzień wystarcza sam `./build.sh` — wgrywanie idzie z Windows przez
+AVRDUDESS (sekcja „Wgrywanie”).
 
 Instalacja toolchainu (jednorazowo, bez `sudo` — wszystko w katalogu domowym):
 
@@ -287,6 +292,10 @@ mediana + histereza).
 
 Podgląd zawartości EEPROM (w tym banków i `last_bank`):
 
+- **AVRDUDESS (Windows) — podstawowa droga:** pamięć **EEPROM** → *Read* →
+  plik `dumps/eeprom_YYYY-MM-DD.eep` (format Intel HEX).
+- **avrdude w WSL — tylko wariant awaryjny** (gdy Pololu jest przypięty):
+
 ```bash
 # zrzut z chipa (ISP) — nazywaj inaczej niż artefakt budowania!
 avrdude -c stk500v2 -p atmega328p -P /dev/atu-isp -b 115200 \
@@ -306,39 +315,45 @@ Skrypt sam wykrywa format (binarny / Intel HEX) i waliduje `last_bin`
 wskazuje istniejący wpis. Wpisy ze starym bitem 7 w Ls są wypisane
 w sekcji `UWAGA`. Działa na `python3` z Ubuntu (sprawdzone: 3.14).
 
-## Wgrywanie (tylko ISP — programator Pololu, STK500v2)
+## Wgrywanie (tylko ISP — głównie AVRDUDESS w Windows)
 
-**W kości nie ma bootloadera**, więc nie ma wgrywania po serialu: `-c arduino`
-(bootloader) nie zadziała. Jedyna droga to **ISP przez programator Pololu**.
+**W kości nie ma bootloadera**, więc nie ma wgrywania po serialu (`-c arduino`
+nie zadziała) — jedyna droga to **ISP**. Programator Pololu USB AVR Programmer
+v2.1 (STK500v2) jest wspólny z innymi urządzeniami, a jego porty w Ubuntu są
+**wyłączone** (nie ma `/dev/atu-isp`), więc **na co dzień wgrywamy z Windows
+przez AVRDUDESS**. Build zostaje w WSL.
 
-Najprościej:
+### Podstawowa droga: AVRDUDESS (Windows)
 
-```bash
-./build.sh --upload                 # build + wgranie, /dev/atu-isp (udev) lub /dev/ttyACM*
-./build.sh --upload -p /dev/atu-isp # ręcznie, gdy auto-detekcja zawiedzie
-```
+1. **Build w WSL:** `./build.sh` → `build/ATU_500.hex` (flash) oraz
+   `build/ATU_500.eep` (obraz EEPROM z `.elf`, zwykle pusty — to nie zrzut
+   z chipa).
+2. **AVRDUDESS:**
+   - **MCU:** `ATmega328P`,
+   - **Programmer:** `STK500` / `STK500v2` (`-c stk500v2`), **Port:** COM
+     **Programming Port** programatora Pololu (w Windows COM14; numer zależy
+     od gniazda USB — sprawdź w Menedżerze urządzeń),
+   - **Flash:** plik `build/ATU_500.hex`, format **Intel HEX**, operacja
+     *Write*,
+   - **„Disable flash erase”: WYŁĄCZONE** (chip erase ma działać).
+3. Wynik: `28430 bytes of flash verified` (rozmiar z aktualnego builda).
 
-Ręcznie (to samo, co robi skrypt):
-
-```bash
-ls -l /dev/atu-isp                  # stała nazwa z reguły udev (albo /dev/ttyACM*)
-avrdude -C ~/.arduino15/packages/arduino/tools/avrdude/6.3.0-arduino17/etc/avrdude.conf \
-  -p atmega328p -c stk500v2 -P /dev/atu-isp -b 115200 \
-  -U flash:w:build/ATU_500.hex:i
-```
-
-**Bez `-D`** — `-D` wstrzymuje *chip erase*, a przy ISP (STK500v2) nikt nie
-kasuje stron przed zapisem. Flash da się programować tylko z 1→0, więc strony
-wymagające 0→1 zostają stare. Objaw:
+**Dlaczego bez „Disable flash erase”:** przy ISP (STK500v2) nikt nie kasuje
+stron przed zapisem, a flash programuje się tylko z 1→0. Ze wstrzymanym
+*chip erase* strony wymagające 0→1 zostają stare i kończy się to:
 
 ```
 Warning: flash verification mismatch
   device 0x02 != input 0x03 at addr 0x0003
 ```
 
-(w kości siedział stary wsad). Bez `-D`: `28430 bytes of flash verified`.
+**EEPROM w AVRDUDESS:** wybierz pamięć **EEPROM** i operację *Read* — plik
+zrzutu zapisz do `dumps/eeprom_YYYY-MM-DD.eep` (format Intel HEX, analiza
+`tools/eep_dump.py`); *Write* z takiego pliku przywraca banki. **Build
+nadpisuje `build/ATU_500.eep`** pustym obrazem z `.elf`, a `--clean` kasuje
+cały `build/` — dlatego zrzuty leżą w `dumps/`.
 
-**EEPROM chroni sprzętowo `EESAVE`, nie `-D`:**
+**Bezpieczniki i lock (bez zmian — nie ruszać przy wgrywaniu flasha):**
 
 - `hfuse = 0xD6` → bit3 EESAVE = 0 = **zapis EEPROM podczas chip erase zablokowany**.
 - Test: `avrdude -e` (chip erase) → odczyt EEPROM → **0 różnych bajtów**.
@@ -349,128 +364,57 @@ Warning: flash verification mismatch
   `0x3F` zamiast `0xFF` to najpewniej nieodczytywane bity 7..6 — nie zmienia
   zachowania (weryfikacja flasha i zapis EEPROM działają).
 
-Zapasowo: przed każdym ryzykownym wgraniem można zrobić kopię
-`-U eeprom:r:dumps/eeprom_backup.eep:i` i przywrócić `-U eeprom:w:...:i`
-(format Intel HEX — `:i`, nie `:r`; plik `.bin` nie zadziała z `:i`).
+Kopia zapasowa EEPROM: *Read* w AVRDUDESS (albo
+`-U eeprom:r:dumps/eeprom_backup.eep:i` w WSL) i przywrócenie *Write*
+(`-U eeprom:w:...:i`; format Intel HEX — `:i`, plik `.bin` nie zadziała z `:i`).
 
-### Porty programatora Pololu v2.1 (WSL)
+### Wariant awaryjny: ISP z WSL (`./build.sh --upload`) — nieużywany na co dzień
 
-Pololu v2.1 wystawia **dwa** interfejsy USB CDC. W Windows mają osobne porty
-COM (`Programming Port` = COM14, `TTL Serial Port` = COM15), w WSL **żadnego**
-nie widać, dopóki nie przypniesz go przez `usbipd-win`:
-
-```powershell
-usbipd list                                   # BUSID programatora (obecnie 6-4, 1ffb:00bb)
-usbipd bind --busid 6-4                       # raz na dany port fizyczny — WYMAGA ADMINA
-usbipd attach --wsl --busid 6-4               # Programming Port = ISP (admin niepotrzebny)
-```
-
-| Interfejs | W WSL | Stała nazwa (udev) | Do czego |
-|---|---|---|---|
-| Pololu ... **Programming Port** | `/dev/ttyACM0` | **`/dev/atu-isp`** | ISP przez programator (STK500v2) |
-| Pololu ... TTL Serial Port | `/dev/ttyACM1` | **`/dev/atu-ttl`** | zwykły UART do TX/RX płytki (`Serial`, monitor) |
-
-**Reguła udev — stałe nazwy i uprawnienia** (`tools/99-atu500-pololu.rules`).
-Instalacja raz, wymaga `sudo` (agent nie ma), potem odłączenie/przypięcie USB:
+Funkcja zostaje w `build.sh`, ale wymaga przypięcia programatora do WSL przez
+`usbipd-win` (PowerShell jako administrator dla `bind`, zwykły dla `attach`)
+oraz reguły udev `tools/99-atu500-pololu.rules` (stałe nazwy `/dev/atu-isp` =
+Programming Port i `/dev/atu-ttl` = UART płytki, `MODE=0666`, więc działa też
+sesja agenta bez grupy `dialout`):
 
 ```bash
-sudo cp tools/99-atu500-pololu.rules /etc/udev/rules.d/
-sudo udevadm control --reload-rules
-sudo udevadm trigger --action=add --subsystem-match=tty   # albo usbipd detach/attach
-ls -l /dev/atu-isp /dev/atu-ttl     # MODE=0666 -> działa też sesja agenta bez dialout
+./build.sh --upload                  # build + ISP, jeśli /dev/atu-isp istnieje
+./build.sh --upload -p /dev/ttyACM0  # ręcznie wybrany port
 ```
 
-Reguła dopasowuje `ATTRS{idVendor}=="1ffb"`, `idProduct=="00bb"` i numer
-interfejsu z **`ENV{ID_USB_INTERFACE_NUM}`** (`01` / `03`) — bez tego oba
-interfejsy mają identyczny `ID_MODEL`, a numeracja `ttyACM*` zależy od
-kolejności przypinania.
+Ręcznie to samo (bez `-D` — przy ISP chip erase jest konieczny):
 
-**Pułapka (2026-11-15): `ATTRS{bInterfaceNumber}` NIE działa.** udev wymaga,
-żeby **wszystkie** `ATTRS{...}` z jednej reguły pasowały do **tego samego**
-urządzenia nadrzędnego: `bInterfaceNumber` jest na węźle interfejsu
-(`1-1:1.1`), a `idVendor`/`idProduct` na węźle urządzenia (`1-1`) — żaden
-wspólny przodek nie ma obu i reguła po cichu nie pasuje. Objaw:
-`udevadm test -v /sys/class/tty/ttyACM0` pokazuje
-`ATTRS{bInterfaceNumber}=="01": Cannot read sysfs attribute` na poziomie `1-1`.
-Dlatego numer interfejsu bierzemy z `ENV{ID_USB_INTERFACE_NUM}` (ustawia go
-wbudowany `usb_id` w `60-serial.rules`, a nasz plik `99-*` idzie później).
+```bash
+avrdude -C ~/.arduino15/packages/arduino/tools/avrdude/6.3.0-arduino17/etc/avrdude.conf \
+  -p atmega328p -c stk500v2 -P /dev/atu-isp -b 115200 \
+  -U flash:w:build/ATU_500.hex:i
+```
 
-`MODE=0666` jest celowe: usługa OpenCode startuje z WSL przed `usermod`
-i nie ma grupy `dialout`; alternatywa to `MODE=0660` + praca po `su - $USER`.
-
-**Stan 2026-11-15: działa** — po `reload-rules` + `trigger --action=add
---subsystem-match=tty` powstają `atu-isp -> ttyACM0` i `atu-ttl -> ttyACM1`
-(oba `crw-rw-rw-`), bez `chmod` i bez odpinalnia USB. `./build.sh --upload`
-samo wybiera `/dev/atu-isp` i zapisuje `28430 bytes of flash verified`,
-EEPROM nietknięty (banki + `last_bank` bez zmian). Sam `trigger` wystarcza —
-`usbipd detach/attach` potrzebny tylko po restarcie WSL.
-
-Sprawdzone 2026-11-15 (usbipd-win 5.3.0):
-
-- `usbipd.exe` leży w `C:\Program Files\usbipd-win\` i jest w **maszynowym**
-  PATH — po instalacji **otwórz nowe okno PowerShell**, bo stare ma PATH
-  z pamięci (`usbipd : The term 'usbipd' is not recognized`). Awaryjnie:
-  pełna ścieżka `& "C:\Program Files\usbipd-win\usbipd.exe" list`.
-- `bind` bez podniesionych uprawnień kończy się `error: Access denied; this
-  operation requires administrator privileges` — uruchom PowerShell jako
-  administrator. `attach` admina nie wymaga.
-- Jeśli `bind` ostrzega `Unknown USB filter 'hhdusbh64' may be incompatible`,
-  użyj `usbipd bind --busid 6-4 --force`.
-- BUSID zależy od **fizycznego portu USB** (przepięcie do innego gniazda =
-  nowy BUSID, ale `bind` zostaje przy starym porcie).
-- Po `attach` urządzenie znika z Windows — do `avrdude.exe`/Sloebera po stronie
-  Windows trzeba je najpierw `usbipd detach`.
-- Uprawnienia: **nic nie trzeba robić** — reguła udev ustawia `MODE=0666`,
-  więc `avrdude` działa także z sesji agenta (usługa OpenCode startuje z WSL
-  przed `usermod` i nie ma grupy `dialout`). Wcześniejsze obejścia
-  (`usermod -aG dialout`, `su - $USER`, `chmod a+rw`) są już zbędne;
-  `sg`/`newgrp` w Ubuntu 26.04 zresztą nie istnieją.
-- Numeracja `ttyACM*` zależy od kolejności przypinania, a w WSL `udev` daje
-  **ten sam** `ID_MODEL` dla obu interfejsów, więc rozpoznajemy po numerze
-  interfejsu USB: **Programming Port = para 0/1** (niższy numer),
-  TTL Serial = para 2/3. Sprawdzone: `ttyACM0` → `bInterfaceNumber=01`,
-  `ttyACM1` → `03`. `build.sh` bierze najpierw `/dev/atu-isp` (jeśli reguła
-  jest zainstalowana), a bez niej najniższy numer; `-p` pozwala wymusić.
-- `-b` nie ma znaczenia dla portu Programming (USB CDC), działa 57600 i 115200.
-
-**Stan 2026-11-15: działa** — `usbipd bind` (admin, `--force` przy ostrzeżeniu
-o `hhdusbh64`) → `usbipd attach --wsl --busid 6-4` → `./build.sh --upload`
-zapisało `28430 bytes of flash verified`, EEPROM przeżył (EESAVE).
+Co warto wiedzieć, gdy sięgasz po ten wariant:
 
 - **Płytka musi być zasilona** (`Vtarget` ≈ 5.0 V). Bez zasilania programator
   odpowiada (`Firmware Version 2.10`), ale podaje `Vtarget : 1.2 V`, a `avrdude`
   kończy `stk500v2_command(): command failed` / `initialization failed, rc=-1`
-  — to nie błąd portu ani uprawnień. Szybki test: `-U flash:v:build/ATU_500.hex:i`
-  (nic nie zapisuje) i `-v` w celu odczytu `Vtarget`.
-- Zrzut EEPROM po wgraniu 2026-11-15 (`dumps/eeprom_2026-11-15_po_wgraniu.*`)
-  potwierdził, że banki i `last_bank` przetrwały zapis flasha.
-
-- `attach` **nie przeżywa** restartu WSL/Windows — po `wsl --shutdown` trzeba
-  `usbipd attach` ponownie (BUSID 6-4 dla tego samego gniazda USB).
-- Sesja agenta (usługa OpenCode) startuje przy starcie WSL i **nie ma** grupy
-  `dialout`, ale dzięki `MODE=0666` z reguły udev `avrdude` działa z niej bez
-  przeszkód (sprawdzone: wgranie i weryfikacja z agenta 2026-11-15).
-  Bez reguły udev objaw to `Permission denied` na `/dev/ttyACM0`; wtedy
-  wgrywaj w swojej powłoce (`su - $USER`) albo doraźnie
-  `sudo chmod a+rw /dev/ttyACM0` (wraca po odłączeniu USB).
-- Podgląd `Serial` (115200) idzie przez drugi interfejs,
-  `/dev/atu-ttl` (`/dev/ttyACM1`, TTL Serial); ISP go nie zajmuje:
+  — to nie błąd portu ani uprawnień. Test bez zapisu:
+  `-U flash:v:build/ATU_500.hex:i` albo `-U signature:r:-:h` (`0x1E 0x95 0x0F`
+  = ATmega328P).
+- `usbipd attach` **nie przeżywa** restartu WSL/Windows, a BUSID zależy od
+  fizycznego gniazda USB (dla obecnego portu 6-4, `1ffb:00bb`). Po `attach`
+  urządzenie znika z Windows — do AVRDUDESS trzeba je najpierw `usbipd detach`.
+- Numeracja `ttyACM*` zależy od kolejności przypinania, a WSL daje ten sam
+  `ID_MODEL` dla obu interfejsów — Programming Port to para 0/1 (niższy numer).
+  Dlatego reguła udev rozpoznaje interfejs po `ENV{ID_USB_INTERFACE_NUM}`, a
+  **nie** po `ATTRS{bInterfaceNumber}` (pułapka opisana w pliku reguły).
+  `build.sh` bierze najpierw `/dev/atu-isp`, bez reguły najniższy numer `ttyACM*`;
+  `-p` wymusza port, a `-b` nie ma znaczenia (USB CDC).
+- Podgląd `Serial` (115200) idzie drugim interfejsem, `/dev/atu-ttl`:
   `stty -F /dev/atu-ttl 115200 raw -echo && cat /dev/atu-ttl`.
-
-Sprawdzenie łączności (nic nie zapisuje):
-
-```bash
-avrdude -C ~/.arduino15/packages/arduino/tools/avrdude/6.3.0-arduino17/etc/avrdude.conf \
-  -c stk500v2 -p atmega328p -P /dev/atu-isp -b 115200 -U signature:r:-:h
-# 0x1E 0x95 0x0F = ATmega328P
-```
-
-Awaryjnie (gdy `usbipd` nie działa): `avrdude.exe` z Windows przez interop —
-`/mnt/c/...avrdude.exe -P COM14`; wtedy działa numeracja COM z Windows.
+- Ten wariant zapisuje ten sam HEX bez `-D`; EEPROM nadal chroni EESAVE
+  (sprawdzone 2026-11-15: wgranie + zrzut — banki i `last_bank` bez zmian).
 
 ## Sloeber (Windows) — tylko do oglądania kodu
 
-Build, wgrywanie i testy robimy z WSL (`./build.sh`). Sloeber 4.4.3
+Build i testy robimy z WSL (`./build.sh`), a wgrywanie z Windows
+(AVRDUDESS — patrz sekcja o wgrywaniu). Sloeber 4.4.3
 (`D:\Sloeber443\sloeber-ide.exe`, Eclipse 4.30) zostaje jako **przeglądarka
 kodu i podglądarka zmian** — nie jest źródłem prawdy o tym, czy projekt się
 kompiluje.

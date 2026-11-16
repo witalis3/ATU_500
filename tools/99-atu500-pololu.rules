@@ -6,6 +6,11 @@
 #   numer interfejsu 01 = Programming Port (ISP, STK500v2)  -> /dev/atu-isp
 #   numer interfejsu 03 = TTL Serial Port (UART plytki)     -> /dev/atu-ttl
 #
+# To WARIANT AWARYJNY — na co dzień nie jest potrzebny: programator Pololu jest
+# wspólny z innymi urządzeniami, a wgrywanie i zrzuty EEPROM robi się z Windows
+# przez AVRDUDESS (build/ATU_500.hex). Reguła przydaje się tylko wtedy, gdy
+# świadomie przypniesz Pololu do WSL (usbipd attach) i użyjesz ./build.sh --upload.
+#
 # Instalacja (raz, wymaga sudo):
 #   sudo cp tools/99-atu500-pololu.rules /etc/udev/rules.d/
 #   sudo udevadm control --reload-rules
