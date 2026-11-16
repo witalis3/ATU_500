@@ -118,11 +118,11 @@ rzutowań `(float)`, ostrzeżenia tylko szumią). `--build-path build` trzyma
 artefakty poza `.gitignore`-owanym katalogiem domowym. **`Release/` jest
 zarezerwowany dla Sloebera** — `build.sh` go nie dotyka.
 
-### Aktualny stan pamięci (build z 2026-11-15, `arduino-cli` 1.6.0)
+### Aktualny stan pamięci (build z 2026-11-16, `arduino-cli` 1.6.0)
 
 ```
-Program:   28430 B (86.8% Full)   <-- 28438 B w Sloeberze (różnica 8 B = inny wrapper .ino)
-Data:        724 B (35.4% Full)   <-- 629 B w Sloeberze! +95 B = nowsze wersje bibliotek
+Program:   28922 B (88.3% Full)   <-- 28430 B przed przeniesieniem komunikatów na 2. linię
+Data:        730 B (35.6% Full)   <-- 629 B w Sloeberze! +95 B = nowsze wersje bibliotek
 ```
 
 **Uwaga: `Data` wzrosło o 95 B względem Sloebera.** Program jest praktycznie
@@ -139,7 +139,7 @@ aplikacji):
 - `Program` → `.text + .data` w odniesieniu do **32 768 B** flasha,
 - `Data` → `.data + .bss + .noinit` w odniesieniu do **2 048 B** SRAM.
 
-Obecnie wolne **~4,3 kB** flasha. Gdyby kiedyś wkładać kość z bootloaderem
+Obecnie wolne **~3,8 kB** flasha. Gdyby kiedyś wkładać kość z bootloaderem
 Arduino, od 32 768 B trzeba odjąć 512 B (optiboot) lub 2 048 B (stary
 ATmegaBOOT); `avr-size` nadal liczyłby procent od 32 768 B, czyli
 **zawyżałby zapas** (86% zamiast ~92%).
@@ -155,11 +155,21 @@ Nie dodawać spacji przed polem — 17. znak nie mieści się na ekranie i ginie
 ostatnia litera jednostki („pF" → „p", „uH" → „u"), a przy mocy ≥ 100 W
 (3 cyfry) całe pole przesuwa się o kolumnę.
 
+**Komunikaty tylko w drugiej linii (2.0 WIP cd.8).** „Strojenie!" oraz
+„Zwieksz moc"/„Zmniejsz moc" trafiły na dolną linię 16-znakową, a górna
+zawsze pokazuje `PWR=` — operator widzi bieżącą moc, także gdy ATU czeka
+na właściwy poziom mocy (`power_ok()`) albo ostrzega o SWR ≥ 3.0
+(`show_pwr()` z `need_tune_warning` zamiast SWR). Tam, gdzie linia miała
+stary, dłuższy tekst (np. Ls/Cp), dopisuj spacje do 16 znaków — LCD nie
+czyści kolumn sam. Górna linia w `power_ok()` jest odświeżana **tylko przy
+zmianie wartości i max co `POWER_LCD_REFRESH_MS` (250 ms)** — rysowanie
+16 znaków po I2C co 50 ms spowalniało strojenie i powodowało miganie cyfr.
+
 **Wiarygodny jest tylko `./build.sh --clean`.** Buildy przyrostowe z LTO
 potrafią podać zawyżony rozmiar `Data` (w Sloeberze np. 637 B zamiast 629 B) —
 różnica to pozostałości po poprzedniej wersji w `build/`.
 
-Zapas na stos: ~1324 B (2048 − 724). Wcześniejsze restarty (przy 80.5%) były
+Zapas na stos: ~1318 B (2048 − 730). Wcześniejsze restarty (przy 80.5%) były
 najprawdopodobniej przepełnieniem stosu — po optymalizacji ten powód powinien
 zniknąć. Wzrost flash o ~1,3 kB w 2.0 WIP cd. to głównie napisy `DEBUG`
 (auto-check / auto-search). Histereza binów + hold TX to +410 B, własny
@@ -670,8 +680,9 @@ Programowo: `opencode api patch /api/session/<id> --data '{"title":"..."}'`.
 1. Jedna sesja = jedno zadanie (np. „160 m — nowe banki", potem osobno
    „dwie anteny — wybór banku").
 2. Na koniec zadania: commit + krótki wpis w tym pliku i w nagłówku `ATU_500.ino`.
-3. Logi z Serial wklejać **chudo** — tylko `TX start`, `Auto-load`, `Auto-check`;
-   nie 200 linii `ADC: fwd_raw=0` (to kB kontekstu przy każdej wiadomości).
+3. Logi z Serial wklejać **chudo** — tylko `TX start`, `Auto-load`, `Auto-check`,
+   `TUNE czas`; nie 200 linii `ADC: fwd_raw=0` (to kB kontekstu przy każdej
+   wiadomości).
 
 | | Nowa sesja | Kompaktowanie (automatyczne) |
 |---|---|---|

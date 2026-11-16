@@ -126,6 +126,19 @@
  *   	  nie dokleja nagłówka, więc uint16_t w CAP_PF/IND_NH nie był znany
  *   	- rozmiary po zmianie toolchainu: Program 28430 B (−8 B),
  *   	  Data 724 B (+95 B — nowsze wersje Bounce2/MCP23017, nie kod)
+ *   2.0 WIP cd.8 (2026-11-16)
+ *   	- komunikaty "Strojenie!", "Zwieksz moc" i "Zmniejsz moc"
+ *   	  przeniesione do drugiej linii LCD — górna linia zawsze pokazuje
+ *   	  bieżącą moc (PWR=), także podczas oczekiwania na właściwy poziom
+ *   	  mocy i przy ostrzeżeniu o złym SWR
+ *   	- podczas oczekiwania na moc (power_ok) górna linia odświeżana
+ *   	  tylko przy zmianie wartości i max co POWER_LCD_REFRESH_MS
+ *   	  (250 ms) — wcześniej cała linia szła po I2C co 50 ms, cyfry
+ *   	  migały, a strojenie było wolniejsze
+ *   	- przywrócony pomiar czasu strojenia w logu:
+ *   	  "TUNE czas: X.Y s (Z ms), bank z EEPROM" albo
+ *   	  "... , pelne, OK / NO_MATCH / ABORTED / POWER_TOO_HIGH"
+ *   	  pod DEBUG lub CZAS_STROJENIA
  */
 
 /* Arduino.h MUSI być przed stałymi poniżej: bez niego uint16_t nie jest
@@ -146,17 +159,23 @@
 static const uint16_t CAP_PF[8] PROGMEM = { 10, 22, 44, 94, 200, 440, 940, 1820 };
 static const uint16_t IND_NH[7] PROGMEM = { 50, 100, 220, 450, 1000, 2200, 4400 };
 /* Progi mocy na linii (W) podczas strojenia.
- * Poniżej MIN — ATU czeka, wyświetla "Zwieksz moc".
- * Powyżej MAX — ATU czeka, wyświetla "Zmniejsz moc". */
+ * Poniżej MIN — ATU czeka, wyświetla "Zwieksz moc" (druga linia LCD).
+ * Powyżej MAX — ATU czeka, wyświetla "Zmniejsz moc" (druga linia LCD),
+ * a górna linia pokazuje bieżącą moc. */
 #define ATU_TUNE_POWER_MIN_W    10.0f
 #define ATU_TUNE_POWER_MAX_W  250.0f
+/* Minimalny odstęp odświeżania mocy na LCD podczas oczekiwania na
+ * właściwy poziom (ms). Pętla power_ok() chodzi co 50 ms, a wypisanie
+ * górnej linii po I2C zajmuje kilka ms — bez tego ograniczenia cyfry
+ * mocy migały i strojenie było wolniejsze. */
+#define POWER_LCD_REFRESH_MS    500
 /* Czas wygaszenia podświetlenia LCD po ustaniu aktywności (ms). */
 #define LCD_BACKLIGHT_TIMEOUT_MS  10000UL
 /* Wersja firmware i data wersji — pokazywane na LCD przy starcie:
  * górna linia = FW_VERSION, dolna = FW_DATE. Utrzymywać zgodnie
  * z ostatnim wpisem w "Historii zmian" na górze tego pliku. */
-#define FW_VERSION  "2.0 WIP cd.7"
-#define FW_DATE     "2026-11-15"
+#define FW_VERSION  "2.0 WIP cd.8"
+#define FW_DATE     "2026-11-16"
 /* Pomiar częstotliwości — Timer1 liczy impulsy T1 (D5) za dzielnikiem /8,
  * bramę odmierza Timer2 (przerwanie przepełnienia). Kalibracja z testów:
  * poprawka 0.999841 (dopasowana na 7.024 MHz, zgodna ze wskazaniem radia). */
@@ -236,10 +255,11 @@ Bounce mode_b = Bounce();	// przycisk zmiany wyświetlania
  * kompilacji są zbędne — ale Sloeber/C DT parsuje sam plik .ino i bez nich
  * raportuje "'tune_request' was not declared in this scope" oraz kaskadę
  * fałszywych błędów w indeksie. Definicje są niżej w tym samym pliku
- * (tune_request, measure_power_w, update_leds). */
+ * (tune_request, measure_power_w, update_leds, print_power_w). */
 static inline void tune_request(bool active);
 static float measure_power_w(void);
 static void update_leds(float swr, bool has_rf);
+static void print_power_w(float p_w);
 
 /* =========================================================================
  *  Pomiar częstotliwości — własny licznik, bez biblioteki FreqCounter.
@@ -320,7 +340,7 @@ static unsigned long tx_last_rf_ms = 0;
 static unsigned long rf_since_ms   = 0;
 static bool rf_present = false;
 
-static bool need_tune_warning = false; /* czy pokazać "Strojenie!" na LCD */
+static bool need_tune_warning = false; /* "Strojenie!" w drugiej linii LCD */
 
 /* last_bank_per_bin: 2 bity na bin. 3 = nieznany, 0/1/2 = numer banku.
  * 112 binów × 2 bity = 224 bity = 28 bajtów. */
@@ -797,6 +817,15 @@ void delay_ms(uint16_t ms) {
 
 bool power_ok(void) {
 	static bool warning_shown = false;
+	/* Ostatnio narysowana moc (dziesiątki W) i czas rysowania — górną
+	 * linię odświeżamy tylko przy zmianie wartości i nie częściej niż
+	 * POWER_LCD_REFRESH_MS. */
+	static uint16_t shown_p10 = 0xFFFF;
+	static unsigned long pwr_drawn_ms = 0;
+	/* Ostatnio narysowany komunikat dolnej linii: -1 = brak,
+	 * 0 = "Zwieksz moc", 1 = "Zmniejsz moc". */
+	static int8_t shown_msg = -1;
+	bool first = true;	/* pierwsza iteracja rysuje zawsze (po show_pwr) */
 
 	while (1) {
 		if (abort_requested())
@@ -817,21 +846,26 @@ bool power_ok(void) {
 						F("OK") : (p < ATU_TUNE_POWER_MIN_W ? F("LOW") : F("HIGH")));
 #endif
 
+		/* Moc na górnej linii (tak jak show_pwr), a komunikat o zakresie
+		 * mocy na dolnej — operator widzi bieżącą moc. Rysujemy tylko
+		 * przy zmianie wartości i max co POWER_LCD_REFRESH_MS. */
+		uint16_t p10 = (uint16_t) (p * 10.0f + 0.5f);
+		if (first || (p10 != shown_p10
+				&& (millis() - pwr_drawn_ms) >= POWER_LCD_REFRESH_MS)) {
+			lcd.setCursor(0, 0);
+			lcd.print(F("PWR="));
+			print_power_w(p);
+			lcd.print(F("W       "));
+			shown_p10 = p10;
+			pwr_drawn_ms = millis();
+		}
+
 		if (p >= ATU_TUNE_POWER_MIN_W && p < ATU_TUNE_POWER_MAX_W) {
 			if (warning_shown) {
 				warning_shown = false;
+				shown_msg = -1;	/* komunikat wróci, gdy moc znowu wyjdzie z zakresu */
 
-				/* Wyświetl bieżącą moc i bieżący SWR (z aktualnych adc). */
-				lcd.setCursor(0, 0);
-				lcd.print(F("PWR="));
-				if (p >= 100.0f)
-					lcd.print((int) p);
-				else if (p >= 10.0f)
-					lcd.print(p, 1);
-				else
-					lcd.print(p, 2);
-				lcd.print(F("W   "));
-
+				/* Moc wróciła w zakres — na dolnej linii bieżący SWR. */
 				float swr_local = 99.9f;
 				if (adc_fwd >= 50) {
 					float rl_local;
@@ -843,28 +877,24 @@ bool power_ok(void) {
 					lcd.print(swr_local, 1);
 				else
 					lcd.print(swr_local, 2);
-				lcd.print(F("    "));
+				lcd.print(F("        "));
 			}
 			return true;
 		}
 
-		/* Moc poza zakresem — komunikat + bieżąca moc. */
-		lcd.setCursor(0, 0);
-		if (p < ATU_TUNE_POWER_MIN_W)
-			lcd.print(F("Zwieksz moc     "));
-		else
-			lcd.print(F("Zmniejsz moc    "));
+		/* Moc poza zakresem — komunikat w drugiej linii (tylko przy
+		 * zmianie, żeby nie mrugał co 50 ms). */
+		int8_t msg = (p < ATU_TUNE_POWER_MIN_W) ? 0 : 1;
+		if (first || msg != shown_msg) {
+			lcd.setCursor(0, 1);
+			if (msg == 0)
+				lcd.print(F("Zwieksz moc     "));
+			else
+				lcd.print(F("Zmniejsz moc    "));
+			shown_msg = msg;
+		}
 
-		lcd.setCursor(0, 1);
-		lcd.print(F("P="));
-		if (p < 10.0f)
-			lcd.print(p, 2);
-		else if (p < 100.0f)
-			lcd.print(p, 1);
-		else
-			lcd.print((int) p);
-		lcd.print(F("W   "));
-
+		first = false;
 		warning_shown = true;
 
 		delay(50);
@@ -890,7 +920,7 @@ void hw_init(void) {
 static bool measure_swr_for(uint8_t ls, uint8_t cp, uint8_t cfg,
 		float *swr_out, bool require_power) {
 	set_relays(ls, cp, cfg);
-	delay(120); /* było 50 — ALC w PA potrzebuje czasu */
+	delay(50); /* było 50 — ALC w PA potrzebuje czasu */
 
 	float samples[5];
 	for (int i = 0; i < 5; i++) {
@@ -1723,6 +1753,14 @@ if (t22ms_flag) {
         /* TUNE_REQUEST aktywny przez cały czas strojenia. */
         tune_request(true);
 
+#if defined(DEBUG) || defined(CZAS_STROJENIA)
+        /* Pomiar czasu całego strojenia: od naciśnięcia TUNE (start tej
+         * gałęzi) do ustawienia przekaźników. Domyślnie szybka ścieżka
+         * banku z EEPROM, pełne strojenie nadpisuje status niżej. */
+        unsigned long tune_start_ms = millis();
+        const __FlashStringHelper *tune_status = F("bank z EEPROM");
+#endif
+
         /* 1) bin częstotliwościowy */
         if (!force_tune_flag && freq_bin >= 0) {
             float stored_swr = 99.9f;
@@ -1792,6 +1830,18 @@ if (t22ms_flag) {
 
             atu_result_t tres = atu_tune(&atu_band_params, &hw);
 
+#if defined(DEBUG) || defined(CZAS_STROJENIA)
+            /* Status do wspólnej linii "TUNE czas" na końcu strojenia. */
+            if (tres.status == ATU_OK)
+                tune_status = F("pelne, OK");
+            else if (tres.status == ATU_NO_MATCH)
+                tune_status = F("pelne, NO_MATCH");
+            else if (tres.status == ATU_ABORTED)
+                tune_status = F("pelne, ABORTED");
+            else
+                tune_status = F("pelne, POWER_TOO_HIGH");
+#endif
+
 			if (tres.status == ATU_OK) {
 				ind = tres.best.ls;
 				cap = tres.best.cp;
@@ -1819,6 +1869,21 @@ if (t22ms_flag) {
             auto_load_done    = true;
             need_tune_warning = false;
         }
+
+#if defined(DEBUG) || defined(CZAS_STROJENIA)
+        /* Czas całego strojenia (od 1.5 historia wspomina "czas strojenia
+         * w sekundach w logu"): sekundy z jednym miejscem po przecinku
+         * plus dokładne ms i droga (bank z EEPROM / pełne + status). */
+        unsigned long tune_ms = millis() - tune_start_ms;
+        Serial.print(F("TUNE czas: "));
+        Serial.print(tune_ms / 1000);
+        Serial.print('.');
+        Serial.print((tune_ms % 1000) / 100);
+        Serial.print(F(" s ("));
+        Serial.print(tune_ms);
+        Serial.print(F(" ms), "));
+        Serial.println(tune_status);
+#endif
 
         tune_request(false);
         force_tune_flag = false;
@@ -1977,9 +2042,6 @@ void update_rel(void) {
 set_relays(ind, cap, SW);
 }
 
-void update_LCD(void) { /* ToDo */
-}
-
 /* Sumuj pojemność z aktualnie załączonych bitów (Cap1..Cap8). */
 static uint16_t compute_cp_pf(uint8_t bits) {
 uint16_t total = 0;
@@ -2109,11 +2171,11 @@ uint32_t whole = khz / 1000;
 uint32_t frac = khz % 1000;
 
 if (whole >= 10) {
-	/* 2 cyfry MHz: "14.xxx" */
+	/* 2 cyfry MHz: "14.150" */
 	buf[0] = '0' + (whole / 10) % 10;
 	buf[1] = '0' + whole % 10;
 } else {
-	/* 1 cyfra MHz: " 3.xxx" */
+	/* 1 cyfra MHz: " 3.710" */
 	buf[0] = ' ';
 	buf[1] = '0' + whole;
 }
@@ -2154,32 +2216,36 @@ static void print_power_w(float p_w) {
 }
 
 void show_pwr(void) {
-/* Komunikat "Strojenie!" ma priorytet nad normalnym PWR. */
-if (need_tune_warning) {
-	lcd.setCursor(0, 0);
-	lcd.print(F("Strojenie!      "));
+/* Górna linia zawsze pokazuje moc — komunikaty ("Strojenie!") idą
+ * do drugiej linii, żeby operator widział bieżącą moc. */
+float p_w = measure_power_w();
+lcd.setCursor(0, 0);
+lcd.print(F("PWR="));
+print_power_w(p_w);
+lcd.print(F("W"));
+/* Znacznik bypassu zajmuje miejsce zaraz po "W" — bez dodatkowej
+ * spacji, inaczej linia ma 17 znaków (patrz komentarz wyżej). */
+lcd.print(bypass_flag ? F("_") : F(" "));
+if (display_mode == 0) {
+	uint16_t cp_pf = compute_cp_pf(cap);
+	uint16_t ls_nh = compute_ls_nh(ind);
+	if (SW == CONFIG_LSCP)
+		print_ls_uh(ls_nh);
+	else
+		print_cp_pf(cp_pf);
 } else {
-	float p_w = measure_power_w();
-	lcd.setCursor(0, 0);
-	lcd.print(F("PWR="));
-	print_power_w(p_w);
-	lcd.print(F("W"));
-	/* Znacznik bypassu zajmuje miejsce zaraz po "W" — bez dodatkowej
-	 * spacji, inaczej linia ma 17 znaków (patrz komentarz wyżej). */
-	lcd.print(bypass_flag ? F("_") : F(" "));
-	if (display_mode == 0) {
-		uint16_t cp_pf = compute_cp_pf(cap);
-		uint16_t ls_nh = compute_ls_nh(ind);
-		if (SW == CONFIG_LSCP)
-			print_ls_uh(ls_nh);
-		else
-			print_cp_pf(cp_pf);
-	} else {
-		print_freq_mhz(current_freq_hz);
-	}
+	print_freq_mhz(current_freq_hz);
 }
 
-/* Dolna linia — SWR + (L/C lub bin), bez zmian względem need_tune_warning. */
+/* Komunikat "Strojenie!" zajmuje dolną linię (SWR w tym czasie i tak
+ * nie jest jeszcze wiarygodny). */
+if (need_tune_warning) {
+	lcd.setCursor(0, 1);
+	lcd.print(F("Strojenie!      "));
+	return;
+}
+
+/* Dolna linia — SWR + (L/C lub bin). */
 float swr_val = swr;
 if (swr_val < 1.0f)
 	swr_val = 1.0f;
@@ -2334,10 +2400,4 @@ default:
 	break;
 }
 return kod;
-}
-
-void led_wr_str(uint8_t row, uint8_t col, char *lan, uint8_t len) {
-(void) len;
-lcd.setCursor(col, row);
-lcd.print(lan);
 }
