@@ -1,0 +1,1 @@
+python3 tools/eep_dump.py dumps/ATU_500.eep -o dumps/raport.txt
