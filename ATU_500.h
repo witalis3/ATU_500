@@ -49,8 +49,9 @@ void  show_pwr(void);
 byte  readBandDataPort(void);
 void  led_wr_str(uint8_t row, uint8_t col, char *lan, uint8_t len);
 void set_relays_bypass(void);
-//static void update_leds(float swr, bool has_rf); -> static wywołuje błąd kompilacji
-void update_leds(float swr, bool has_rf);
+/* update_leds() jest funkcją wewnętrzną .ino — prototyp leży w ATU_500.ino,
+ * nie tutaj. Jako `static` w nagłówku dawał w indekserze Sloebera
+ * "call of overloaded 'update_leds(float, bool)' is ambiguous". */
 
 /* Inicjalizacja mostka sprzętowego dla atu_tune() */
 void  hw_init(void);

@@ -579,12 +579,27 @@ avr-g++ -fsyntax-only -std=gnu++11 -mmcu=atmega328p -x c++ ATU_500.ino \
 # ATU_500.ino:1419: error: 'measure_power_w' was not declared in this scope
 ```
 
-Dlatego w `.ino` (za deklaracjami `Bounce`, ~linia 234) stoją dwa prototypy:
-`static inline void tune_request(bool active);` i
-`static float measure_power_w(void);`. Dla kompilacji są zbędne (rozmiar
-bez zmian: 28430 B), ale dzięki nim samodzielny parse jest czysty i indeks
-nie generuje kaskady „could not be resolved". Jeśli dojdzie funkcja używana
-przed definicją — dopisz prototyp w tym samym miejscu.
+Dlatego w `.ino` (za deklaracjami `Bounce`, ~linia 234) stoją trzy
+prototypy:
+
+```cpp
+static inline void tune_request(bool active);
+static float measure_power_w(void);
+static void update_leds(float swr, bool has_rf);
+```
+
+Dla kompilacji są zbędne (rozmiar bez zmian: 28430 B), ale dzięki nim
+samodzielny parse jest czysty i indeks nie generuje kaskady
+„could not be resolved". Jeśli dojdzie funkcja używana przed definicją —
+dopisz prototyp w tym samym miejscu.
+
+**`update_leds` nie ma prawa być w nagłówku.** Jako `static` w `ATU_500.h`
+dawał w indekserze `call of overloaded 'update_leds(float, bool)' is
+ambiguous` (CDT widzi wtedy dwie deklaracje: z nagłówka i wygenerowaną
+w `sloeber.ino.cpp`). Wcześniejsza próba `void update_leds(...)` bez
+`static` kończyła się błędem linkowania, bo `.ino` ma definicję `static`.
+Rozwiązanie: deklaracja tylko w `.ino` (blok prototypów wyżej), w nagłówku
+komentarz — funkcja jest wewnętrzna dla szkicu i nic poza nim jej nie używa.
 
 **Markery `multiple definition of ...` są ze starego builda Sloebera.**
 Gdy Sloeber budował, `make` kompilował także kopie źródeł z `build/` i

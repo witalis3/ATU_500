@@ -235,10 +235,11 @@ Bounce mode_b = Bounce();	// przycisk zmiany wyświetlania
  * arduino-cli generuje je sam do build/sketch/ATU_500.ino.cpp, więc dla
  * kompilacji są zbędne — ale Sloeber/C DT parsuje sam plik .ino i bez nich
  * raportuje "'tune_request' was not declared in this scope" oraz kaskadę
- * fałszywych błędów w indeksie. Definicje: tune_request() ~2044,
- * measure_power_w() ~2049. */
+ * fałszywych błędów w indeksie. Definicje są niżej w tym samym pliku
+ * (tune_request, measure_power_w, update_leds). */
 static inline void tune_request(bool active);
 static float measure_power_w(void);
+static void update_leds(float swr, bool has_rf);
 
 /* =========================================================================
  *  Pomiar częstotliwości — własny licznik, bez biblioteki FreqCounter.
