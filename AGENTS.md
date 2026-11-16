@@ -196,6 +196,17 @@ zapamiętane własne ustawienia Ls/Cp/config w tym samym binie. Pełne strojenie
 **nie przesuwa** banków — pisze do slotu pustego, potem najgorszego zmierzonego,
 potem do slotu bieżącej anteny (`applied_bank`), a dopiero na końcu do 0.
 
+**Stan banków po cd.13 (2026-11-16, 80 m):**
+- **3.525 MHz (bin 11):** pełne strojenie (długie TUNE) zapisało wynik do
+  **banku 1** — to jest właściwy wpis dla tej częstotliwości; `load_bin_bank()`
+  trafia w niego przez `last_bank` pasma i RAM per bin.
+- **bin 11 bank 0** (`Ls=132 Cp=100 cfg=0`, w zrzucie z 16.11 dawał SWR ≈ 48)
+  to stary wpis po innym ustawieniu anteny. Zostaje nieużywany — nie kasować
+  ręcznie; nadpisze go dopiero strojenie przy wszystkich trzech slotach
+  zajętych (slot = najgorszy zmierzony).
+- bin 11 bank 2 jest pusty, więc przed strojeniem LCD pokazywał `#11b-`
+  (cd.13 pokazuje bank tylko dla binu stojącego na przekaźnikach).
+
 Mapa EEPROM (`atu_eeprom.h`):
 
 | Adresy | Rozmiar | Zawartość |
