@@ -21,6 +21,7 @@
 #define TUNE_BUTTON_PIN   7    // przycisk TUNE
 #define AUTO_BUTTON_PIN   5    // przycisk trybu AUTO
 #define BYPASS_BUTTON_PIN 6    // przycisk włączenia ominięcia skrzynki ATU
+#define RESET_BUTTON_PIN  A0   // reset Ls=0/Cp=0, kolejne nacisniecia zmieniaja config
 #define FWD_PIN           A7   // wejście ADC do pomiaru fali padającej
 #define REF_PIN           A6   // wejście ADC do pomiaru fali odbitej
 #define SW_PIN            A1   // przełączanie kondensatorów przód/tył IN/OUT

@@ -120,11 +120,11 @@ rzutowań `(float)`, ostrzeżenia tylko szumią). `--build-path build` trzyma
 artefakty poza `.gitignore`-owanym katalogiem domowym. **`Release/` jest
 zarezerwowany dla Sloebera** — `build.sh` go nie dotyka.
 
-### Aktualny stan pamięci (build z 2026-11-16, `arduino-cli` 1.6.0)
+### Aktualny stan pamięci (build z 2026-11-17, `arduino-cli` 1.6.0)
 
 ```
-Program:   29534 B (90.1% Full)   <-- cd.13; cd.12: 29282 B, cd.10: 28338 B,
-Data:        761 B (37.2% Full)       cd.9: 28764 B, cd.8: 28922 B
+Program:   29788 B (90.9% Full)   <-- cd.14; cd.13: 29534 B, cd.12: 29282 B,
+Data:        779 B (38.0% Full)       cd.10: 28338 B, cd.9: 28764 B
 ```
 
 **Uwaga: `Data` wzrosło o 99 B względem Sloebera.** Program jest praktycznie
@@ -141,7 +141,7 @@ aplikacji):
 - `Program` → `.text + .data` w odniesieniu do **32 768 B** flasha,
 - `Data` → `.data + .bss + .noinit` w odniesieniu do **2 048 B** SRAM.
 
-Obecnie wolne **~3,2 kB** flasha. Gdyby kiedyś wkładać kość z bootloaderem
+Obecnie wolne **~2,9 kB** flasha. Gdyby kiedyś wkładać kość z bootloaderem
 Arduino, od 32 768 B trzeba odjąć 512 B (optiboot) lub 2 048 B (stary
 ATmegaBOOT); `avr-size` nadal liczyłby procent od 32 768 B, czyli
 **zawyżałby zapas** (86% zamiast ~92%).
@@ -171,7 +171,7 @@ zmianie wartości i max co `POWER_LCD_REFRESH_MS` (250 ms)** — rysowanie
 potrafią podać zawyżony rozmiar `Data` (w Sloeberze np. 637 B zamiast 629 B) —
 różnica to pozostałości po poprzedniej wersji w `build/`.
 
-Zapas na stos: ~1287 B (2048 − 761). Wcześniejsze restarty (przy 80.5%) były
+Zapas na stos: ~1269 B (2048 − 779). Wcześniejsze restarty (przy 80.5%) były
 najprawdopodobniej przepełnieniem stosu — po optymalizacji ten powód powinien
 zniknąć. Wzrost flash o ~1,3 kB w 2.0 WIP cd. to głównie napisy `DEBUG`
 (auto-check / auto-search). Histereza binów + hold TX to +410 B, własny
@@ -269,6 +269,15 @@ w auto-checku (`ATU_500.ino`, blok po `AUTO_SWR_CHECK_DELAY_MS`):
 dotyczy tego samego binu** (`bin == applied_bin`), inaczej `-`. To ten sam
 defekt co wyżej — mieszanie binu z częstotliwości i `applied_bank` dawało
 `#11b2` dla binu, który banku 2 nie ma.
+
+**Reset ustawień (2.0 WIP cd.14).** Przycisk **RESET na A0**: gdy Ls/Cp są
+niezerowe, naciśnięcie zeruje oba (wszystkie cewki i kondensatory OFF,
+`Ls=0 Cp=0`); gdy już jest 0/0, kolejne naciśnięcia przełączają config
+**LsCp ↔ CpLs** bez ruszania Ls/Cp. Config widać na LCD w trybie 0:
+indukcyjność w górnej linii = LsCp, pojemność w górnej linii = CpLs
+(dolna linia pokazuje wtedy drugą wielkość). Przycisk działa poza TUNE
+i poza BYPASS; nie zapisuje EEPROM, a `applied_bin`/`applied_bank` są
+zerowane, więc AUTO ocenia stan od nowa przy następnym TX.
 
 **Przerwane TUNE przywraca dopasowanie (cd.13).** `ATU_ABORTED` nie jest
 obsługiwany przez `atu_tune()` (przekaźniki stoją w środku skanu), więc

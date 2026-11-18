@@ -211,6 +211,14 @@
  *   	- przerwane TUNE (ATU_ABORTED) przywraca dopasowanie sprzed
  *   	  naciśnięcia TUNE; wcześniej ind/cap zostawały 0/0, update_rel()
  *   	  otwierał wszystkie L i C, a SWR po aborcie skakał > 10
+ *   2.0 WIP cd.14 (2026-11-17)
+ *   	- nowy przycisk RESET (A0): pierwsze naciśnięcie zeruje ustawienia
+ *   	  (wszystkie cewki i kondensatory OFF, Ls=0 Cp=0), a kolejne
+ *   	  przełączają config LsCp <-> CpLs bez ruszania Ls/Cp
+ *   	- config widać na LCD (tryb 0): indukcyjność w górnej linii =
+ *   	  LsCp, pojemność w górnej linii = CpLs — bez zmian w show_pwr()
+ *   	- przycisk działa poza TUNE i poza BYPASS; po resecie
+ *   	  applied_bin/applied_bank = -1, bo stan nie pochodzi z EEPROM
  */
 
 /* Arduino.h MUSI być przed stałymi poniżej: bez niego uint16_t nie jest
@@ -253,8 +261,8 @@ static const uint16_t IND_NH[8] PROGMEM = { 50, 100, 220, 450, 1000, 2200, 4400,
 /* Wersja firmware i data wersji — pokazywane na LCD przy starcie:
  * górna linia = FW_VERSION, dolna = FW_DATE. Utrzymywać zgodnie
  * z ostatnim wpisem w "Historii zmian" na górze tego pliku. */
-#define FW_VERSION  "2.0 WIP cd.13"
-#define FW_DATE     "2026-11-16"
+#define FW_VERSION  "2.0 WIP cd.14"
+#define FW_DATE     "2026-11-17"
 /* Pomiar częstotliwości — Timer1 liczy impulsy T1 (D5) za dzielnikiem /8,
  * bramę odmierza Timer2 (przerwanie przepełnienia). Kalibracja z testów:
  * poprawka 0.999841 (dopasowana na 7.024 MHz, zgodna ze wskazaniem radia). */
@@ -328,6 +336,7 @@ Bounce tune_b = Bounce();
 Bounce bypass_b = Bounce();
 bool bypass_flag = false; /* true = wszystkie przekaźniki OFF */
 Bounce mode_b = Bounce();	// przycisk zmiany wyświetlania
+Bounce reset_b = Bounce();	// reset Ls=0/Cp=0 + przełączanie config
 
 /* Prototypy funkcji używanych w tym pliku przed ich definicją.
  * arduino-cli generuje je sam do build/sketch/ATU_500.ino.cpp, więc dla
@@ -1219,6 +1228,9 @@ void setup() {
 
 	mode_b.attach(MODE_BUTTON_PIN, INPUT_PULLUP);
 	mode_b.interval(20);
+
+	reset_b.attach(RESET_BUTTON_PIN, INPUT_PULLUP);
+	reset_b.interval(20);
 
 	hw_init();
 /*
@@ -2150,6 +2162,35 @@ if (t22ms_flag) {
 #ifdef DEBUG
 		Serial.print(F("Display mode: "));
 		Serial.println(display_mode);
+#endif
+	}
+
+	/* --- RESET ustawień (tylko poza TUNE i BYPASS) ---
+	 * Gdy na przekaźnikach jest cokolwiek włączone, naciśnięcie zeruje
+	 * ustawienia: wszystkie cewki i kondensatory OFF (Ls=0 Cp=0).
+	 * Gdy Ls=Cp=0, kolejne naciśnięcia przełączają config
+	 * LsCp <-> CpLs. Config widać w trybie 0: indukcyjność w górnej
+	 * linii LCD = LsCp, pojemność w górnej linii = CpLs. */
+	reset_b.update();
+	if (reset_b.fell() && !tune_flag && !bypass_flag) {
+		uint8_t cfg = SW;
+		if (ind != 0 || cap != 0) {
+			ind = 0;
+			cap = 0;
+		} else {
+			cfg = (SW == CONFIG_LSCP) ? CONFIG_CPLS : CONFIG_LSCP;
+		}
+		set_relays(ind, cap, cfg);
+		/* To nie jest wpis z EEPROM — AUTO ma ocenić stan od nowa. */
+		applied_bin = -1;
+		applied_bank = -1;
+#ifdef DEBUG
+		Serial.print(F("RESET: Ls="));
+		Serial.print((int) ind);
+		Serial.print(F(" Cp="));
+		Serial.print((int) cap);
+		Serial.print(F(" cfg="));
+		Serial.println((int) SW);
 #endif
 	}
 

@@ -9,7 +9,7 @@ bez bootloadera). Inspirowana ATU-100 N7DDC oraz algorytmem strojenia K6JCA.
 - Strojenie automatyczne (algorytm K6JCA) — `atu_tune.cpp`
 - Pamięć ustawień w EEPROM: banki i biny częstotliwości — `atu_eeprom.cpp`
 - Tryb AUTO: detekcja TX, sprawdzanie SWR, ochrona PA (tłumik 6 dB)
-- Panel: LCD 16x2 (I2C), 4 przyciski, diody LED SWR
+- Panel: LCD 16x2 (I2C), 5 przycisków, diody LED SWR
 - Ekran startowy: wersja firmware + data wersji
 - Pomiar mocy i SWR z mostka: Vf (A7) / Vr (A6)
 
@@ -55,8 +55,8 @@ zarezerwowany dla Sloebera i `build.sh` go nie dotyka. Szczegóły: `AGENTS.md`
 ## Pamięć — jak czytać `avr-size`
 
 ```
-Program:   29282 bytes (89.4% Full)
-Data:        761 bytes (37.2% Full)
+Program:   29788 bytes (90.9% Full)
+Data:        779 bytes (38.0% Full)
 ```
 
 Procenty liczone są **do całej pamięci mikrokontrolera**, a nie do obszaru
@@ -69,12 +69,12 @@ pozostałego po bootloaderze:
 
 **Ten projekt nie używa bootloadera** (wgrywanie ISP przez programator
 Pololu / STK500v2), więc do dyspozycji jest całe 32 kB: obecnie wolne
-**~3,5 kB** flasha. Gdyby ktoś wgrywał przez bootloader Arduino, od 32 768 B
+**~2,9 kB** flasha. Gdyby ktoś wgrywał przez bootloader Arduino, od 32 768 B
 trzeba odjąć jego rozmiar (optiboot 512 B, stary ATmegaBOOT 2 048 B) — wtedy
 `avr-size` podałby zbyt optymistyczny procent (86% zamiast ~92%).
 
-Krytyczny jest **SRAM**, nie flash: przy 761 B zajętych na stos zostaje
-~1 287 B. Przekroczenie 75% (1 536 B) = natychmiastowa optymalizacja
+Krytyczny jest **SRAM**, nie flash: przy 779 B zajętych na stos zostaje
+~1 269 B. Przekroczenie 75% (1 536 B) = natychmiastowa optymalizacja
 (szczegóły i sposoby oszczędzania w `AGENTS.md`).
 
 Ekran startowy pokazuje wersję (górna linia) i datę wersji (dolna linia) —
