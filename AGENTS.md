@@ -404,12 +404,45 @@ więc: 1000 = 10 dB (SWR 1,9), 1400 = SWR 1,5, 2500 = 25 dB (SWR 1,12).
 Do cd.9 flaga `done` w `atu_tune()` **nigdy nie była ustawiana**, więc etap 3
 chodził zawsze (dwa pełne skany 2D) — to była główna strata czasu.
 
+### Strojenie wymuszone (długie TUNE, cd.15)
+
+`atu_tune(p, start, force, hw)` — `force == true` (długie przytrzymanie TUNE,
+`force_tune_flag` w `.ino`; banki są wtedy pomijane):
+
+- **etap 2 (ory CpLs) chodzi ZAWSZE** — bez bramki `ATU_RL_DONE`/`WARM_MIN`,
+  a wygrywa lepszy wynik. Powód (3566 kHz, 2026-11-18): krótkie TUNE kończyło
+  na LsCp z SWR ~1,5, choć w CpLs da się zejść poniżej 1,1,
+- **fallback 2D bramkowany `ATU_RL_BEST = 2500` (SWR ~1,12)** zamiast
+  `ATU_RL_DONE`: 2D LsCp, a potem 2D CpLs chodzą dopóki najlepszy wynik jest
+  poniżej tego progu (koszt w najgorszym razie ~400 pomiarów / ~12 s),
+- `start` („na ciepło”) jest **ignorowany** — wymuszone strojenie zawsze
+  startuje od 0,0.
+
+Krótkie TUNE działa dokładnie jak w cd.12 (te same bramki: 1,5 / SWR 3).
+
+Pierwszy test na sprzęcie (3566 kHz / 80 m, 2026-11-18, długie TUNE):
+
+```
+TUNE etap 1: LsCp ory rl=1460, 111 pom.    <- SWR 1,46
+TUNE etap 2: CpLs ory rl=72,   160 pom.    <- SWR 24, fałszywy szczyt
+TUNE etap 3: LsCp 2D  rl=1509, 102 pom.    <- SWR 1,43
+TUNE etap 4: CpLs 2D  rl=4176, 130 pom.    <- SWR 1,02, zwycięzca
+TUNE czas: 16.4 s (16490 ms), 503 pomiarow, rl=4176, pelne, OK
+```
+
+Etap 2 pokazuje, dlaczego **nie wolno** bramkować 2D CpLs wynikiem ory CpLs:
+skan ory w tej topologii trafił w fałszywy szczyt (SWR 24), a 2D w tej samej
+topologii znalazł SWR 1,02. Koszt 16,4 s (32,8 ms/punkt) jest jednorazowy —
+bank zapisany przez to strojenie (bin 13, bank 2) sprawia, że następne
+krótkie TUNE trafia w niego jednym pomiarem.
+
 ### Start „na ciepło” (P3a, cd.11)
 
-`atu_tune(p, start, hw)` — `start == NULL` = zimny start od 0,0 (oryginał).
+`atu_tune(p, start, force, hw)` — `start == NULL` = zimny start od 0,0 (oryginał).
 `ATU_500.ino` podaje jako `start` najlepszy zapisany bank binu (ten sam,
 który `try_stored_banks()` zmierzył przed decyzją o pełnym strojeniu;
-przy `force_tune_flag` nie ma banków → zimny start). Start jest brany
+przy `force_tune_flag` nie ma banków → zimny start, a `force = true`
+i tak ignoruje `start`). Start jest brany
 **tylko** przez etap o zgodnym `config`:
 
 - zapisany punkt daje `rl >= ATU_RL_DONE` → koniec strojenia **po jednym

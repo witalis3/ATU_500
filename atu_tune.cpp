@@ -13,6 +13,13 @@
  *  to "bezpiecznik" na przypadki, w których skan ory trafi w fałszywy szczyt
  *  — nie może chodzić bezwarunkowo, bo dwukrotnie wydłuża pełne strojenie.
  *
+ *  Strojenie wymuszone (force = true, długie TUNE) idzie inną drogą:
+ *  oba configi przechodzą etap ory ZAWSZE (żadnej bramki WARM_MIN/DONE),
+ *  a fallback 2D jest bramkowany ostrzejszym progiem ATU_RL_BEST
+ *  (SWR ≈ 1,1) zamiast ATU_RL_DONE. Powód (2026-11-18, 3566 kHz):
+ *  przy krótkim TUNE etap LsCp osiągał SWR 1,5 i CpLs nie był w ogóle
+ *  próbowany, choć w drugiej topologii da się zejść poniżej 1,1.
+ *
  *  Start "na ciepło" (P3a): gdy wywołujący poda zapisaną konfigurację,
  *  etap o zgodnym configu zaczyna od niej zamiast od 0,0 — jeden pomiar
  *  zamiast skanu zgrubnego (K6JCA sam pisze, że to szybsze).
@@ -41,6 +48,12 @@
  * dociągną wynik bez 256-punktowego skanu zgrubnego. Gorszy punkt znaczy,
  * że antena się zmieniła — wtedy pełny skan zgrubny jak w oryginale. */
 #define ATU_RL_WARM_MIN  600
+
+/* Próg jakości strojenia WYMUSZONEGO (długie TUNE): 2500 = 25 dB ≈ SWR 1,12.
+ * W tym trybie fallback 2D chodzi dopóki najlepszy wynik jest poniżej tego
+ * progu — sam ATU_RL_DONE (SWR 1,5) jest dla operatora za słaby, gdy
+ * świadomie zażądał pełnego przeszukania obu topologii. */
+#define ATU_RL_BEST   2500
 
 /* ---------------------- Typy wewnętrzne -------------------------------- */
 
@@ -456,7 +469,7 @@ static void atu_stage_save(uint8_t cfg, uint8_t mode, const atu_point_t *pt,
 }
 
 atu_result_t atu_tune(const atu_band_params_t *p, const atu_point_t *start,
-                      const atu_hw_t *hw_in)
+                      bool force, const atu_hw_t *hw_in)
 {
     atu_result_t result;
     memset(&result, 0, sizeof(result));
@@ -473,11 +486,19 @@ atu_result_t atu_tune(const atu_band_params_t *p, const atu_point_t *start,
     uint8_t mode = ATU_STAGE_ORY;
     atu_point_t best = { 0, 0, 0, 0 };
 
+    /* Strojenie wymuszone = pełne przeszukanie od zera: start "na ciepło"
+     * nie obowiązuje (jego rolę przejmuje pełny skan obu topologii). */
+    const atu_point_t *start_eff = force ? NULL : start;
+
+    /* Próg, poniżej którego uruchamiany jest fallback 2D. Wymuszone
+     * strojenie ma ostrzejszy cel (SWR ~1,1), zwykłe kończy na SWR 1,5. */
+    const uint16_t target = force ? ATU_RL_BEST : ATU_RL_DONE;
+
     /* ---------- Etap 1: pipeline ory w LsCp ---------- */
     {
         atu_point_t cand = { 0, 0, CONFIG_LSCP, 0 };
         uint32_t n0 = result.measurements;
-        rc = atu_full_pipe_ory(&ctx, CONFIG_LSCP, start, &cand, &mode);
+        rc = atu_full_pipe_ory(&ctx, CONFIG_LSCP, start_eff, &cand, &mode);
 
         if (rc == ATU_M_POWER) { result.status = ATU_POWER_TOO_HIGH; return result; }
         if (rc == ATU_M_ABORT) { result.status = ATU_ABORTED;        return result; }
@@ -486,15 +507,19 @@ atu_result_t atu_tune(const atu_band_params_t *p, const atu_point_t *start,
     }
 
     /* ---------- Etap 2: pipeline ory w CpLs ----------
-     * Tylko gdy etap 1 jest blisko optimum (>= ATU_RL_WARM_MIN), a jeszcze
-     * nie osiągnął ATU_RL_DONE. Gdy etap 1 wylądował w głębokim dołku
-     * (< 600 = SWR 3), druga topologia w tym samym dołku prawie nigdy nie
-     * wygrywa — taniej przejść od razu do skanu 2D (pomiar 2026-11-16:
-     * etap 2 kosztował 57 pomiarów i dał 424 przy 367 z etapu 1). */
-    if (best.rl < ATU_RL_DONE && best.rl >= ATU_RL_WARM_MIN) {
+     * Wymuszone strojenie: ZAWSZE — operator chce porównać obie topologie,
+     * nawet gdy LsCp dał już SWR <= 1,5 (2026-11-18: 3566 kHz dawał się
+     * zestroić dopiero w CpLs, a krótkie TUNE kończyło na LsCp).
+     * Zwykłe strojenie: tylko gdy etap 1 jest blisko optimum
+     * (>= ATU_RL_WARM_MIN), a jeszcze nie osiągnął ATU_RL_DONE. Gdy etap 1
+     * wylądował w głębokim dołku (< 600 = SWR 3), druga topologia w tym
+     * samym dołku prawie nigdy nie wygrywa — taniej przejść od razu do
+     * skanu 2D (pomiar 2026-11-16: etap 2 kosztował 57 pomiarów i dał 424
+     * przy 367 z etapu 1). */
+    if (force || (best.rl < ATU_RL_DONE && best.rl >= ATU_RL_WARM_MIN)) {
         atu_point_t cand = { 0, 0, CONFIG_CPLS, 0 };
         uint32_t n0 = result.measurements;
-        rc = atu_full_pipe_ory(&ctx, CONFIG_CPLS, start, &cand, &mode);
+        rc = atu_full_pipe_ory(&ctx, CONFIG_CPLS, start_eff, &cand, &mode);
 
         if (rc == ATU_M_POWER) { result.status = ATU_POWER_TOO_HIGH; return result; }
         if (rc == ATU_M_ABORT) { result.status = ATU_ABORTED;        return result; }
@@ -502,10 +527,11 @@ atu_result_t atu_tune(const atu_band_params_t *p, const atu_point_t *start,
         if (cand.rl > best.rl) best = cand;
     }
 
-    /* ---------- Etap 3: fallback 2D w obu konfiguracjach (gdy wciąż < SWR 1,5) ----------
+    /* ---------- Etap 3: fallback 2D w obu konfiguracjach (gdy wciąż < target) ----------
      * Bezpiecznik na "false peak" skanu ory. Wcześniej chodził bezwarunkowo
-     * (flaga `done` nigdy nie była ustawiana) i podwajał czas strojenia. */
-    if (best.rl < ATU_RL_DONE) {
+     * (flaga `done` nigdy nie była ustawiana) i podwajał czas strojenia.
+     * target = ATU_RL_DONE (SWR 1,5), a przy wymuszonym ATU_RL_BEST. */
+    if (best.rl < target) {
         /* 2D LsCp */
         atu_point_t cand = { 0, 0, CONFIG_LSCP, 0 };
         uint32_t n0 = result.measurements;
@@ -516,11 +542,11 @@ atu_result_t atu_tune(const atu_band_params_t *p, const atu_point_t *start,
         atu_stage_save(CONFIG_LSCP, ATU_STAGE_2D, &cand, n0, result.measurements);
         if (cand.rl > best.rl) best = cand;
 
-        /* 2D CpLs — tylko gdy 2D LsCp nie osiągnął progu. Ta sama zasada
+        /* 2D CpLs — gdy najlepszy wynik nadal poniżej target. Ta sama zasada
          * co dla etapu 2: druga topologia nie ma sensu, gdy pierwsza dała
-         * już SWR <= 1,5. W pomiarze 2026-11-16 etap ten kosztował
-         * 102 pomiary (~2,7 s) i dał 441 przy 2033 z 2D LsCp. */
-        if (best.rl < ATU_RL_DONE) {
+         * już wystarczająco dobry wynik. W pomiarze 2026-11-16 etap ten
+         * kosztował 102 pomiary (~2,7 s) i dał 441 przy 2033 z 2D LsCp. */
+        if (best.rl < target) {
             cand.ls = 0; cand.cp = 0; cand.config = CONFIG_CPLS; cand.rl = 0;
             n0 = result.measurements;
             rc = atu_full_pipe_2d(&ctx, CONFIG_CPLS, &cand);

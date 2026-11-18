@@ -219,6 +219,19 @@
  *   	  LsCp, pojemność w górnej linii = CpLs — bez zmian w show_pwr()
  *   	- przycisk działa poza TUNE i poza BYPASS; po resecie
  *   	  applied_bin/applied_bank = -1, bo stan nie pochodzi z EEPROM
+ *   2.0 WIP cd.15 (2026-11-18)
+ *   	- strojenie wymuszone (długie TUNE) próbuje OBU konfiguracji:
+ *   	  etap ory LsCp i ory CpLs chodzą zawsze (bez bramki SWR 1,5),
+ *   	  a wygrywa lepszy wynik. Powód: 3566 kHz dawało się zestroić
+ *   	  dopiero w CpLs, a krótkie TUNE kończyło na LsCp
+ *   	- fallback 2D przy wymuszonym strojeniu bramkowany progiem
+ *   	  ATU_RL_BEST = 2500 (SWR ~1,1) zamiast ATU_RL_DONE (1,5) —
+ *   	  oba skany 2D chodzą, dopóki najlepszy wynik jest słabszy
+ *   	- atu_tune(p, start, force, hw): nowy parametr force; przy
+ *   	  force = true start "na ciepło" jest ignorowany (pełny skan)
+ *   	- krótkie TUNE bez zmian (ta sama szybka ścieżka co w cd.12)
+ *   	- test 2026-11-18, 3566 kHz: LsCp 1,46 (rl 1460) vs CpLs 2D
+ *   	  1,02 (rl 4176), 503 pomiary / 16,4 s, wynik w bin 13 bank 2
  */
 
 /* Arduino.h MUSI być przed stałymi poniżej: bez niego uint16_t nie jest
@@ -261,8 +274,8 @@ static const uint16_t IND_NH[8] PROGMEM = { 50, 100, 220, 450, 1000, 2200, 4400,
 /* Wersja firmware i data wersji — pokazywane na LCD przy starcie:
  * górna linia = FW_VERSION, dolna = FW_DATE. Utrzymywać zgodnie
  * z ostatnim wpisem w "Historii zmian" na górze tego pliku. */
-#define FW_VERSION  "2.0 WIP cd.14"
-#define FW_DATE     "2026-11-17"
+#define FW_VERSION  "2.0 WIP cd.15"
+#define FW_DATE     "2026-11-18"
 /* Pomiar częstotliwości — Timer1 liczy impulsy T1 (D5) za dzielnikiem /8,
  * bramę odmierza Timer2 (przerwanie przepełnienia). Kalibracja z testów:
  * poprawka 0.999841 (dopasowana na 7.024 MHz, zgodna ze wskazaniem radia). */
@@ -671,6 +684,9 @@ bool t22ms_flag, t250ms_flag, tune_flag;
 static unsigned long tune_press_start_ms = 0;
 static bool tune_long_press_fired = false;
 static bool force_tune_flag = false;
+/* Długie TUNE (>= TUNE_LONGPRESS_MS): pomija banki i uruchamia strojenie
+ * wymuszone — atu_tune() z force = true próbuje obu topologii (LsCp i CpLs)
+ * i celuje w SWR ~1,1 zamiast 1,5 (patrz atu_tune.h). */
 /* Ustawiane, gdy TUNE zostanie naciśnięty w trakcie strojenia. Wykrywane
  * wewnątrz abort_requested()/power_ok(); widoczne dla kolejnych wywołań. */
 static bool tune_abort_flag = false;
@@ -1965,7 +1981,8 @@ if (t22ms_flag) {
             set_relays(0, 0, CONFIG_LSCP);
 
             atu_result_t tres = atu_tune(&atu_band_params,
-                                         have_warm ? &warm_pt : NULL, &hw);
+                                         have_warm ? &warm_pt : NULL,
+                                         force_tune_flag, &hw);
 
 #if defined(DEBUG) || defined(CZAS_STROJENIA)
             /* Liczba pomiarów = koszt pełnego strojenia; rl w tej samej

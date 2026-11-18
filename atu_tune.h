@@ -104,8 +104,13 @@ typedef struct {
 
 /* Start "na ciepło" (P3a): zapisana konfiguracja Ls/Cp z EEPROM.
  * Gdy start == NULL, strojenie zaczyna się od 0,0 jak w oryginale K6JCA.
- * Start jest używany tylko dla etapu o zgodnej konfiguracji (config). */
+ * Start jest używany tylko dla etapu o zgodnej konfiguracji (config).
+ *
+ * force == true (długie TUNE) = strojenie wymuszone: oba configi
+ * (LsCp i CpLs) są zawsze próbowane, a fallback 2D chodzi aż do progu
+ * jakości ATU_RL_BEST (SWR ~1,1) zamiast ATU_RL_DONE (SWR 1,5).
+ * force == false (krótkie TUNE) = dotychczasowa, szybka ścieżka. */
 atu_result_t atu_tune(const atu_band_params_t *p, const atu_point_t *start,
-                      const atu_hw_t *hw);
+                      bool force, const atu_hw_t *hw);
 
 #endif /* ATU_TUNE_H_ */
