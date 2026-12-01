@@ -20,6 +20,12 @@
 #define CONFIG_LSCP   1
 #define CONFIG_CPLS   0
 
+/* Czas ustalenia przekaźników [ms] — wspólny dla algorytmu (atu_tune.cpp)
+ * i ścieżek w ATU_500.ino (auto-load, measure_swr_for). RM85 z Zenerą 27 V
+ * na pinie 9 ULN2803: najdłuższe istotne zdarzenie 8,08 ms (NC zwiera cewkę
+ * przy wyłączaniu; pomiar LA1010, 2026-11-28, po odbiciach). */
+#define ATU_SETTLE_MS  12
+
 /* ---------------------- Typy publiczne --------------------------------- */
 
 typedef struct {

@@ -30,6 +30,8 @@ zapamiętywanie banku per pasmo w EEPROM, automatyczne szukanie innej anteny
 przy SWR ≥ 3.0 (patrz `git log` i nagłówek `ATU_500.ino`, wpis `2.0 WIP cd.`).
 **Cewki:** pełna obsada Ind1..Ind8 — brakująca L8 = 8,8 µH wlutowana
 2026-11-16, więc bit 7 Ls jest realny (szczegóły w sekcji „EEPROM i banki”).
+**Czasy przekaźników:** od cd.16 `ATU_SETTLE_MS = 12` ms (zmierzone RM85,
+LA1010 — szczegóły w sekcji „Czas pełnego strojenia”).
 
 ## Struktura plików
 
@@ -43,6 +45,7 @@ przy SWR ≥ 3.0 (patrz `git log` i nagłówek `ATU_500.ino`, wpis `2.0 WIP cd.`
 | `Release/` | Katalog budowania **Sloebera** (Windows, przez `U:`); nieużywany przez `build.sh` — nie commitowany |
 | `build.sh` | Build / `--clean` / opcjonalny `--upload` (ISP z WSL — wariant awaryjny; na co dzień AVRDUDESS w Windows) — odtwarza HEX/EEP, podaje `avr-size` |
 | `tools/eep_dump.py` | Analiza zrzutu EEPROM (binarny lub Intel HEX) → raport: banki = sloty anten, `last_bin`, `last_bank`, `bootcount`, walidacja |
+| `tools/relays_time_tests/` | Szkic testowy (Arduino IDE): przełącza wybrany przekaźnik lub grupę (`TEST_RELAY_MASK`) 10 Hz do pomiaru czasów oscyloskopem/LA1010 |
 | `dumps/` | Zrzuty EEPROM/flasha z chipa (`eeprom_YYYY-MM-DD.*`, raporty `eep_dump.py`) — **poza katalogiem build**, bo `--clean` je kasuje; katalog nie jest commitowany |
 
 Biblioteki: `LiquidCrystal_I2C` (LCD 16x2, I2C 0x27), `Adafruit_MCP23X08` (ekspandery MCP, magistrala I2C),
@@ -120,11 +123,11 @@ rzutowań `(float)`, ostrzeżenia tylko szumią). `--build-path build` trzyma
 artefakty poza `.gitignore`-owanym katalogiem domowym. **`Release/` jest
 zarezerwowany dla Sloebera** — `build.sh` go nie dotyka.
 
-### Aktualny stan pamięci (build z 2026-11-17, `arduino-cli` 1.6.0)
+### Aktualny stan pamięci (build z 2026-11-28, `arduino-cli` 1.6.0, cd.18)
 
 ```
-Program:   29788 B (90.9% Full)   <-- cd.14; cd.13: 29534 B, cd.12: 29282 B,
-Data:        779 B (38.0% Full)       cd.10: 28338 B, cd.9: 28764 B
+Program:   30112 B (91.9% Full)   <-- cd.18 (DEBUG); cd.17: 29812 B,
+Data:        783 B (38.2% Full)       cd.16: 29808 B, cd.14: 29788 B
 ```
 
 **Uwaga: `Data` wzrosło o 99 B względem Sloebera.** Program jest praktycznie
@@ -141,7 +144,7 @@ aplikacji):
 - `Program` → `.text + .data` w odniesieniu do **32 768 B** flasha,
 - `Data` → `.data + .bss + .noinit` w odniesieniu do **2 048 B** SRAM.
 
-Obecnie wolne **~2,9 kB** flasha. Gdyby kiedyś wkładać kość z bootloaderem
+Obecnie wolne **~2,6 kB** flasha. Gdyby kiedyś wkładać kość z bootloaderem
 Arduino, od 32 768 B trzeba odjąć 512 B (optiboot) lub 2 048 B (stary
 ATmegaBOOT); `avr-size` nadal liczyłby procent od 32 768 B, czyli
 **zawyżałby zapas** (86% zamiast ~92%).
@@ -268,7 +271,10 @@ w auto-checku (`ATU_500.ino`, blok po `AUTO_SWR_CHECK_DELAY_MS`):
 **LCD tryb 1 (`show_pwr()`):** bank jest pokazywany **tylko wtedy, gdy
 dotyczy tego samego binu** (`bin == applied_bin`), inaczej `-`. To ten sam
 defekt co wyżej — mieszanie binu z częstotliwości i `applied_bank` dawało
-`#11b2` dla binu, który banku 2 nie ma.
+`#11b2` dla binu, który banku 2 nie ma. Od cd.17, gdy nie ma świeżego
+pomiaru częstotliwości (`current_freq_hz == 0`: RX po starcie, początek TX,
+TUNE), bin jest brany z `applied_bin`, więc znany bank jest widoczny mimo
+braku RF; sama częstotliwość nadal wymaga nośnej (3 bramki ≈ 66 ms).
 
 **Reset ustawień (2.0 WIP cd.14).** Przycisk **RESET na A0**: gdy Ls/Cp są
 niezerowe, naciśnięcie zeruje oba (wszystkie cewki i kondensatory OFF,
@@ -354,6 +360,17 @@ Jak sprawdzić: przycisk MODE przełącza górną linię LCD na częstotliwość
 (`print_freq_mhz`, rozdzielczość 1 kHz). Nadać nośną o znanej częstotliwości
 (CW/FT8, np. 7.074 MHz wg wskazania radia) i porównać. Rekalibracja: ustawić
 `FREQ_CAL_FACTOR = 1.0`, odczytać zmierzone M, wpisać `F_znane / M`.
+
+Diagnostyka (od cd.18, pod `DEBUG`): w trakcie TX co 250 ms leci
+`FREQ brama: raw=... rf=... n=...` (z `f=...`, gdy brama dała impulsy),
+a przy nowym wyniku `FREQ: ...`; `FREQ: timeout bramy` oznacza, że Timer2
+nie domknął bramki. **`raw = 0` przy `rf=1` = brak impulsów na T1 (D5)** —
+sprawdzać dzielnik/doprowadzenie, nie firmware. `raw > 0`, ale brak
+`FREQ: ...` = wynik odrzucany przez filtr (3 próbki z różnych rejonów
+pasma). Na LCD `  --- ` znaczy po prostu `current_freq_hz == 0`.
+Potwierdzone 2026-11-28: wysunięta złączka T1 dawała `raw=0`, LCD `  --- `
+i bank z Band Data `#102b0`; po wsunięciu złączki `#10b2` i `3.511 MHz`
+(bin 10 = 3.510 MHz, błąd 1 kHz).
 
 Dokładność bezwzględna mało tu jednak waży: bin ma 15…56 kHz, a histereza
 dodaje 5 kHz, więc błąd rzędu 0,05% (3,5 kHz na 40 m) jest bez znaczenia —
@@ -447,7 +464,7 @@ i tak ignoruje `start`). Start jest brany
 
 - zapisany punkt daje `rl >= ATU_RL_DONE` → koniec strojenia **po jednym
   pomiarze** (tryb `trafiony`; w praktyce margines na różnicę pomiaru
-  22 ms vs mediana 5× w `measure_swr_for`),
+  12 ms vs mediana 5× w `measure_swr_for`),
 - `rl >= ATU_RL_WARM_MIN` (600 = 6 dB ≈ SWR 3) → optimum jest blisko:
   square+rect startują z zapisanego punktu, **bez skanu zgrubnego**
   (tryb `cieply`) — na 160/80/60 m to ~256 punktów mniej,
@@ -481,7 +498,7 @@ w `atu_result_t`, bo powiększanie struktury zwracanej przez wartość
 kosztowało flash na kopie przy każdym `return`. `ATU_STAGE_MAX = 4`.
 
 **Koszt jednego punktu** (80 m, `DEBUG` on, I2C 100 kHz) to nie tylko
-`ATU_SETTLE_MS = 22` — razem ~41 ms: 22 ms delay + 3,5 ms ADC + ~5 ms log
+`ATU_SETTLE_MS = 12` — razem ~31 ms: 12 ms delay + 3,5 ms ADC + ~5 ms log
 `set_relays` + ~3,5 ms log `power_ok` + ~6 ms odrys LCD w `power_ok()`.
 Dlatego:
 - `DEBUG_TUNE` (domyślnie OFF) włącza log per punkt; pod `DEBUG` zostają
@@ -492,28 +509,55 @@ Dlatego:
   próbka miała `fwd < 50` (czyli gdy `power_ok()` czekał na moc).
 
 **Pomiar z cd.10 (160 m, bez P3a):** 423 pomiary, 11,1 s → **26,4 ms/punkt**
-(czyli po P1 zostaje praktycznie sam `ATU_SETTLE_MS`). Z tego ~256 punktów to
-skan zgrubny — od pełnej obsady cewek siatka na 160/80/60 m ma 16×16
-(`max_ls` 0x7F→0xFF), wcześniej 8×16.
+(czyli po P1 zostaje praktycznie sam `ATU_SETTLE_MS`, wtedy jeszcze 22 ms).
+Z tego ~256 punktów to skan zgrubny — od pełnej obsady cewek siatka na
+160/80/60 m ma 16×16 (`max_ls` 0x7F→0xFF), wcześniej 8×16.
 
-`ATU_SETTLE_MS = 22` to spadek po K6JCA (u niego 22 ms to był **okres pętli**
-ze strojeniem i debounce), ale w praktyce wystarcza (potwierdzone testami
-2026-11-16). **PA użytkownika nie ma ALC** — czas ustalania to wyłącznie
-przekaźniki, więc nie ma „ukrytego” składnika po stronie nadajnika.
-Przekaźniki RM85 z diodą gaszącą mają czasy działania/zwolnienia rzędu
-10–15 ms, więc 22 ms to zapas ~7–12 ms. Zmniejszenie czasu zwolnienia jest
-możliwe sprzętowo (dioda + dioda Zenera równolegle do cewki), ale wymaga
-testów i lutowania przy każdym przekaźniku — **niezrobione**; zejście
-`ATU_SETTLE_MS` do 10–12 ms (P2) wymaga testu porównawczego (3–5 strojeń na
-tym samym obciążeniu: `rl` + powtarzalność). W innych ścieżkach zostały inne
-wartości tego samego zjawiska — `delay(30)` w auto-load i `delay(50)` w
-`measure_swr_for()` (tam zapas jest większy, bo nie są to ścieżki pełnego
-strojenia).
+### Czas ustalania przekaźników (P2, cd.16)
+
+`ATU_SETTLE_MS = 12` (wcześniej 22). Czasy RM85 zmierzone 2026-11-28
+analizatorem Kingst LA1010, **do ustabilizowania po odbiciach**, na
+przekaźniku C1. Wszystkie cewki mają Zenerę 27 V na pinie 9 ULN2803 (plus
+diody wewnątrz ULN2803), SW — transil 27 V:
+
+| Styk / przypadek | Załączenie cewki | Wyłączenie cewki |
+|---|---|---|
+| NC (cewki L; zwiera induktor) | 2,90 ms | **7,90 ms** (max 8,08) |
+| NO (kondensatory C) | 4,99 ms | 3,22 ms |
+
+Najdłuższe istotne okno to NC zwierający cewkę przy wyłączaniu — do 8,08 ms
+induktor zostaje w torze. 12 ms daje ~4 ms zapasu na rozrzut egzemplarzy
+i jednoczesne przełączanie kilku cewek (zapad 5 V).
+
+**Potwierdzone na sprzęcie (3510 kHz, 2026-11-28, to samo obciążenie):**
+
+| Wersja | Czas/pomiar | 2 etapy | 4 etapy | `rl` (SWR) |
+|---|---|---|---|---|
+| cd.15 (22 ms) | 26,5 ms | 5,4–5,6 s / 204–213 pom. | 10,5 s / 397 pom. | 4000–4829 (1,02–1,008) |
+| cd.16 (12 ms) | 15,9 ms | 3,4 s / 212 pom. | 6,4–6,8 s / 404–429 pom. | 4234–4823 (1,015–1,008) |
+
+Różnica **10,6 ms/pomiar** to dokładnie oczekiwane skrócenie 22→12 ms
+(pozostałe ~0,6 ms to rozrzut), a pełne 4-etapowe strojenie jest ~3,8 s
+krótsze. `rl` bez pogorszenia — wszystkie wyniki odpowiadają SWR ≤ 1,02.
+Liczba pomiarów zależy od ścieżki strojenia (2 vs 4 etapy), nie od settle,
+dlatego czas trzeba porównywać **na pomiar**, a nie wprost przez `TUNE czas`.
+
+**12 ms zostaje wartością domyślną.** 10 ms dałoby tylko 1,9 ms zapasu nad
+zmierzonym maksimum 8,08 ms — zbyt mało przy rozrzucie egzemplarzy i
+jednoczesnym przełączaniu kilku cewek.
+
+**PA użytkownika nie ma ALC** — czas ustalania to wyłącznie przekaźniki,
+więc nie ma „ukrytego” składnika po stronie nadajnika. `ATU_SETTLE_MS` jest
+zdefiniowane raz w `atu_tune.h` i używane zarówno przez algorytm, jak i przez
+`.ino`: auto-load (`delay(ATU_SETTLE_MS)` po wczytaniu banku) oraz
+`measure_swr_for()` (pierwszy pomiar po przełączeniu). Wcześniej stały tam
+30 ms i 50 ms — po pomiarach sprowadzone do tej samej wartości.
 
 **Log podsumowania** (pod `DEBUG`/`CZAS_STROJENIA`): `TUNE czas: X.Y s (Z ms),
 N pomiarow, rl=M, pelne, OK` — `N` i `M` tylko po pełnym strojeniu (`M` w tej
-samej skali co `ATU_RL_DONE`). Pozostałe pomysły: P2 (22 ms → 10-12 ms,
-`Wire.setClock(400000)`) i P3b (grubszy krok zgrubny Ls na 160/80/60 m).
+samej skali co `ATU_RL_DONE`). Pozostałe pomysły: P3b (grubszy krok zgrubny
+Ls na 160/80/60 m) i `Wire.setClock(400000)`; zejście `ATU_SETTLE_MS`
+do 10 ms odrzucone (zbyt mały zapas nad 8,08 ms).
 
 ## Wgrywanie (tylko ISP — głównie AVRDUDESS w Windows)
 

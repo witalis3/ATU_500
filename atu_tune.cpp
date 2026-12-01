@@ -32,7 +32,9 @@
 
 /* ---------------------- Stałe wewnętrzne ------------------------------- */
 
-#define ATU_SETTLE_MS     22    /* przekaźniki + Vrl                      */
+/* ATU_SETTLE_MS (czas ustalenia przekaźników) jest w atu_tune.h —
+ * wspólny dla algorytmu i ścieżek w ATU_500.ino. */
+
 #define ATU_START_MULT    8     /* krok startowy = 8 × min_step           */
 
 /* Próg "gotowe": metryka to rl_db * 100, więc 1400 = 14 dB = SWR 1,5.

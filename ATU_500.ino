@@ -232,6 +232,40 @@
  *   	- krótkie TUNE bez zmian (ta sama szybka ścieżka co w cd.12)
  *   	- test 2026-11-18, 3566 kHz: LsCp 1,46 (rl 1460) vs CpLs 2D
  *   	  1,02 (rl 4176), 503 pomiary / 16,4 s, wynik w bin 13 bank 2
+ *   2.0 WIP cd.16 (2026-11-28)
+ *   	- ATU_SETTLE_MS 22 -> 12 ms po pomiarach RM85 (LA1010, 2026-11-28).
+ *   	  Wszystkie cewki mają Zenerę 27 V na pinie 9 ULN2803 (plus diody
+ *   	  wewnątrz ULN2803), SW — transil 27 V, więc czasy są skrócone.
+ *   	  Najdłuższe istotne zdarzenie: 8,08 ms (NC zwiera cewkę przy
+ *   	  WYŁĄCZANIU; dla C/NO najdłuższe jest załączenie = 5,1 ms).
+ *   	  Czasy mierzone do ustabilizowania po odbiciach, więc 12 ms daje
+ *   	  ~4 ms zapasu. Pełne strojenie ~10 ms krótsze na punkt (~5 s / 500)
+ *   	- tools/relays_time_tests: tryb TEST_RELAY_MASK do przełączania
+ *   	  kilku przekaźników naraz (test zapadu 5 V i czasów przy zmianie
+ *   	  całego portu, jak w set_relays())
+ *   	- ATU_SETTLE_MS przeniesione do atu_tune.h — jedna wartość dla
+ *   	  algorytmu i .ino. Auto-load: delay(30) -> ATU_SETTLE_MS,
+ *   	  measure_swr_for: delay(50) -> ATU_SETTLE_MS. Szukanie banków
+ *   	  ~40 ms krótsze na bank, auto-load ~18 ms
+ *   	- test 2026-11-28, 3510 kHz (to samo obciążenie): cd.15 26,5
+ *   	  ms/pomiar vs cd.16 15,9 ms/pomiar; pełne 4-etapowe 10,5 s ->
+ *   	  6,4-6,8 s, 2-etapowe 5,4-5,6 s -> 3,4 s. rl bez pogorszenia
+ *   	  (SWR 1,008-1,02). 12 ms zostaje — 10 ms odrzucone (za mały zapas)
+ *   2.0 WIP cd.17 (2026-11-28)
+ *   	- LCD tryb 1: gdy nie ma świeżego pomiaru częstotliwości
+ *   	  (current_freq_hz == 0 — RX po starcie, początek TX, TUNE),
+ *   	  bin do wyświetlenia bierze applied_bin zamiast freq_to_bin(0).
+ *   	  Wcześniej po TUNE (pomiar freq wstrzymany przez tune_flag)
+ *   	  LCD pokazywał "  ----" mimo znanego banku; teraz np. "#13b2"
+ *   	  (slot '-' gdy bank nieznany). Sama częstotliwość nadal wymaga
+ *   	  nośnej (3 bramki ~66 ms), bez RF jest "  --- "
+ *   2.0 WIP cd.18 (2026-11-28)
+ *   	- diagnostyka pomiaru częstotliwości pod DEBUG: co 250 ms
+ *   	  "FREQ brama: raw=... rf=... n=..." (raw z bramki, obecność
+ *   	  nośnej, liczba próbek filtra) oraz "FREQ: ..." przy nowym
+ *   	  wyniku; timeout bramy też jest logowany. Pozwala odróżnić brak
+ *   	  impulsów T1 (raw=0) od odrzucenia przez filtr/bin (raw>0).
+ *   	  LCD bez zmian: "  --- " = current_freq_hz == 0 (brak pomiaru)
  */
 
 /* Arduino.h MUSI być przed stałymi poniżej: bez niego uint16_t nie jest
@@ -274,8 +308,8 @@ static const uint16_t IND_NH[8] PROGMEM = { 50, 100, 220, 450, 1000, 2200, 4400,
 /* Wersja firmware i data wersji — pokazywane na LCD przy starcie:
  * górna linia = FW_VERSION, dolna = FW_DATE. Utrzymywać zgodnie
  * z ostatnim wpisem w "Historii zmian" na górze tego pliku. */
-#define FW_VERSION  "2.0 WIP cd.15"
-#define FW_DATE     "2026-11-18"
+#define FW_VERSION  "2.0 WIP cd.18"
+#define FW_DATE     "2026-11-28"
 /* Pomiar częstotliwości — Timer1 liczy impulsy T1 (D5) za dzielnikiem /8,
  * bramę odmierza Timer2 (przerwanie przepełnienia). Kalibracja z testów:
  * poprawka 0.999841 (dopasowana na 7.024 MHz, zgodna ze wskazaniem radia). */
@@ -305,9 +339,9 @@ static const uint16_t IND_NH[8] PROGMEM = { 50, 100, 220, 450, 1000, 2200, 4400,
 #define AUTO_SWR_CHECK_DELAY_MS  40	// 1 tick pomiaru (22 ms) + zapas
 
 /* Minimalny czas ciągłej nośnej, po którym auto-check może uruchomić
- * szukanie banków (try_stored_banks ≈ 3 × 180 ms). Krótkie elementy CW
- * nie mogą płacić takiej blokady — szukanie odpala się dopiero przy
- * dłuższej nośnej (SSB, FT8, TUNE). */
+ * szukanie banków (try_stored_banks: do 3 banków × (settle + 5 próbek) —
+ * ~3 × 80 ms). Krótkie elementy CW nie mogą płacić takiej blokady —
+ * szukanie odpala się dopiero przy dłuższej nośnej (SSB, FT8, TUNE). */
 #define AUTO_SEARCH_MIN_TX_MS  400
 
 /* Odstęp między automatycznymi próbami innych banków przy SWR >= 3.0.
@@ -1023,7 +1057,7 @@ void hw_init(void) {
 static bool measure_swr_for(uint8_t ls, uint8_t cp, uint8_t cfg,
 		float *swr_out, bool require_power) {
 	set_relays(ls, cp, cfg);
-	delay(50); /* ustalenie przekaźników + zapas (PA nie ma ALC) */
+	delay(ATU_SETTLE_MS); /* ustalenie przekaźników (zmierzone max 8,08 ms) */
 
 	float samples[5];
 	for (int i = 0; i < 5; i++) {
@@ -1398,6 +1432,9 @@ static bool freq_update(bool rf_now)
 		if ((millis() - freq_measure_start) > 30UL) {
 			freq_abort();
 			current_freq_hz = 0;
+#ifdef DEBUG
+			Serial.println(F("FREQ: timeout bramy"));
+#endif
 		}
 		return false;
 	}
@@ -1408,19 +1445,49 @@ static bool freq_update(bool rf_now)
 
 	/* Nośna zniknęła w trakcie bramy albo licznik złapał śmieci:
 	 * wynik do kosza, kolejna próbka przy następnym ticku. */
-	if (!rf_now || raw < 50)
-		return false;
+	bool gate_ok = (rf_now && raw >= 50);
+	uint32_t f = 0;
+	if (gate_ok) {
+		/* f_rf_hz = raw × divider × (1e6/gate_us) × kalibracja */
+		f = (uint32_t) ((float) raw * (float) FREQ_DIVIDER
+				* (1000000.0f / (float) FREQ_GATE_US) * FREQ_CAL_FACTOR);
+	}
 
-	/* f_rf_hz = raw × divider × (1e6/gate_us) × kalibracja */
-	uint32_t f = (uint32_t) ((float) raw * (float) FREQ_DIVIDER
-			* (1000000.0f / (float) FREQ_GATE_US) * FREQ_CAL_FACTOR);
+#ifdef DEBUG
+	/* Co 250 ms: surowy wynik bramy — pozwala odróżnić brak impulsów
+	 * na T1 (raw=0) od odrzucenia przez filtr/bin (raw>0, f podane). */
+	{
+		static unsigned long freq_dbg_ms = 0;
+		if ((millis() - freq_dbg_ms) >= 250UL) {
+			freq_dbg_ms = millis();
+			Serial.print(F("FREQ brama: raw="));
+			Serial.print(raw);
+			Serial.print(F(" rf="));
+			Serial.print(rf_now ? 1 : 0);
+			Serial.print(F(" n="));
+			Serial.print(freq_sample_n);
+			if (gate_ok) {
+				Serial.print(F(" f="));
+				Serial.print(f);
+			}
+			Serial.println();
+		}
+	}
+#endif
+
+	if (!gate_ok)
+		return false;
 
 	if (!freq_filter(f, &f))
 		return false;
 
+#ifdef DEBUG
+	if (f != current_freq_hz) {
+		Serial.print(F("FREQ: "));
+		Serial.println(f);
+	}
+#endif
 	current_freq_hz = f;
-	//Serial.print(F("FREQ: ")); Serial.print(f);
-	//Serial.print(F(" raw=")); Serial.println(raw);
 	return true;
 }
 
@@ -1705,7 +1772,7 @@ void loop() {
 					if (p.ls != ind || p.cp != cap || p.config != SW) {
 						tune_request(true);
 						set_relays(p.ls, p.cp, p.config);
-						delay(30); /* czas ustalenia przekaźników */
+						delay(ATU_SETTLE_MS); /* czas ustalenia przekaźników */
 						tune_request(false);
 						ind = p.ls;
 						cap = p.cp;
@@ -2537,8 +2604,17 @@ if (display_mode == 0) {
 	 * (np. 3.510 -> 3.525) bin liczy się z częstotliwości, a
 	 * applied_bank opisuje jeszcze stan poprzedniego binu — mieszanie
 	 * ich dawało "#11b2" dla binu 11, którego bank 2 jest pusty
-	 * (przekaźniki trzymały konfigurację binu 10). */
-	int bin = freq_to_bin_hyst(current_freq_hz, applied_bin);
+	 * (przekaźniki trzymały konfigurację binu 10).
+	 * Gdy nie ma świeżego pomiaru częstotliwości (RX po starcie,
+	 * początek TX, TUNE — pomiar jest wtedy wstrzymany), bierzemy
+	 * applied_bin: to bin, którego dotyczy stan przekaźników i
+	 * zapisany bank. Wcześniej freq_to_bin_hyst(0, ...) dawał -1
+	 * i po TUNE LCD pokazywał "  ----" mimo znanego banku. */
+	int bin = -1;
+	if (current_freq_hz > 0)
+		bin = freq_to_bin_hyst(current_freq_hz, applied_bin);
+	if (bin < 0)
+		bin = applied_bin;
 	int bank_shown = (bin >= 0 && bin == applied_bin) ? applied_bank : -1;
 	if (bin < 0) {
 		lcd.print(F("  ----"));
